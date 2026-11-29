@@ -177,3 +177,66 @@ final class EditingLineGuardTests: XCTestCase {
         XCTAssertEqual(ReflectionSections.parse(ReflectionSections.editingLine(in: text, section: 0, line: 0, to: "直した"))[0].body, "直した")
     }
 }
+
+final class VoiceCueTests: XCTestCase {
+    private func piece(_ t: String, _ db: Double?) -> Feedback.Piece { Feedback.Piece(text: t, start: 0, end: 1, rmsDB: db) }
+
+    /// 大きな声 (本人の可能性が高い) の行に [近]、小さな声の行に [遠] を付ける。校正で数文字変わった行も対応づける。
+    func testMarksNearAndFarLines() {
+        let pieces = [piece("明日の会議の資料を作ります", -18), piece("本日のニュースです東京では", -40),
+                      piece("じゃあ金曜までにお願いね", -20), piece("はい分かりました", -22)]
+        let transcript = "明日の会議の資料を作ります。\n本日のニュースです。東京では\nじゃあ金曜までにお願いね\nはい、わかりました"
+        let out = Feedback.annotate(transcript: transcript, pieces: pieces)?.components(separatedBy: "\n")
+        XCTAssertEqual(out?.map { String($0.prefix(3)) }, ["[近]", "[遠]", "[近]", "[近]"])
+    }
+
+    /// 音量の分かる区切りが少ない・幅が狭い録音は、見分けられないため印を付けない (元の文字起こしを使う)。
+    func testNoMarksWithoutUsefulLevels() {
+        XCTAssertNil(Feedback.annotate(transcript: "a\nb", pieces: [piece("a", -20), piece("b", -40)]))
+        let flat = [piece("一つ目の文です", -20), piece("二つ目の文です", -21), piece("三つ目の文です", -22)]
+        XCTAssertNil(Feedback.annotate(transcript: "一つ目の文です\n二つ目の文です\n三つ目の文です", pieces: flat))
+    }
+
+    /// 定型文として除いた区切りを飛ばして、後ろの行を正しい区切りに対応づける。
+    func testSkipsRemovedPieces() {
+        let pieces = [piece("ご視聴ありがとうございました", -45), piece("昼ごはんは何にしようか", -15),
+                      piece("ラーメンがいいな", -17), piece("遠くの音声です", -42)]
+        let out = Feedback.annotate(transcript: "昼ごはんは何にしようか\nラーメンがいいな", pieces: pieces)
+        XCTAssertEqual(out, "[近] 昼ごはんは何にしようか\n[近] ラーメンがいいな")
+    }
+
+    /// 区間の音量は、持ち上げる前の元の音量で測る。範囲外・短すぎる区間は nil。
+    func testLevelsUseOriginalVolume() {
+        let samples = [Float](repeating: 0.5, count: 16_000)  // 倍率 10 で持ち上げた後の音声
+        let p = Feedback.withLevels([Feedback.Piece(text: "x", start: 0, end: 1), Feedback.Piece(text: "y", start: 5, end: 6)],
+                                    samples: samples, gain: 10)
+        XCTAssertEqual(p[0].rmsDB ?? 0, -26, accuracy: 0.1)  // 0.05 → -26 dBFS
+        XCTAssertNil(p[1].rmsDB)
+    }
+
+    /// モデルが写してしまった印は要約から外す。
+    func testStripsMarksFromOutput() {
+        XCTAssertEqual(Feedback.strippingVoiceMarks("【要点】\n- [近] 資料を作る\n- [遠]テレビ"), "【要点】\n- 資料を作る\n- テレビ")
+    }
+}
+
+final class VoiceCueEdgeTests: XCTestCase {
+    private func piece(_ t: String, _ db: Double?) -> Feedback.Piece { Feedback.Piece(text: t, start: 0, end: 1, rmsDB: db) }
+
+    /// 本人のいないテレビだけの録音 (全体に小さい声) は、大きいほうでも [近] にしない。
+    func testQuietRecordingHasNoNearMarks() {
+        let pieces = [piece("本日のニュースです", -38), piece("続いて天気です", -45), piece("関東は晴れでしょう", -36),
+                      piece("スポーツの話題です", -47)]
+        let out = Feedback.annotate(transcript: pieces.map(\.text).joined(separator: "\n"), pieces: pieces)
+        XCTAssertNotNil(out)
+        XCTAssertFalse(out?.contains("[近]") ?? true)
+    }
+
+    /// 同じ文の繰り返し (文字起こしでは 1 行) の後ろの行にも印を付けられる。
+    func testRepeatedPiecesDoNotStallMatching() {
+        var pieces = (0..<8).map { _ in piece("はい", -30) }  // 相づちは小さめ、次の文は大きい
+        pieces += [piece("明日の打ち合わせは十時からです", -19), piece("テレビの音声が流れています", -42)]
+        let out = Feedback.annotate(transcript: "はい\n明日の打ち合わせは十時からです\nテレビの音声が流れています", pieces: pieces)
+        XCTAssertEqual(out?.components(separatedBy: "\n").map { String($0.prefix(3)) }, ["[遠]", "[近]", "[遠]"])
+    }
+}

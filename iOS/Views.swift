@@ -347,10 +347,16 @@ struct DetailView: View {
     @State private var error: String?
     @Environment(\.scenePhase) private var scenePhase
     @State private var level: AudioLevel?
+    @State private var showFlag = false
+    @State private var feedback: Feedback.Case?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if let f = feedback, f.flaggedAt != nil {
+                    Label("要約がおかしいと記録済み" + (f.note.isEmpty ? "" : ": \(f.note)"), systemImage: "flag.fill")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 // やることには台帳 (完了・削除・編集) を重ねて見せる。保存している要約の本文はそのまま
                 if let s = rec.summary {
                     Section("要約") {
@@ -368,6 +374,14 @@ struct DetailView: View {
                     } footer: {
                         if rec.rawTranscript != nil { Text("誤変換を端末内で直しています。") }
                     }
+                }
+                if rec.transcript != nil {
+                    NavigationLink {
+                        VoiceLabelView(rec: rec)
+                    } label: {
+                        Label("声の種類の印を付ける (自分・他人・動画)", systemImage: "person.wave.2")
+                    }
+                    .font(.subheadline)
                 }
                 // 無音などで文字が残らなかった案内 (status は done) は失敗ではないため赤にしない
                 if let e = rec.errorMessage ?? error { Text(e).foregroundStyle(rec.statusRaw == "done" && error == nil ? .orange : .red) }
@@ -394,15 +408,24 @@ struct DetailView: View {
                         Button("再文字起こし") { pipeline.retry(rec) }
                         ShareLink(item: rec.fileURL) { Label("音声ファイルを共有", systemImage: "waveform") }
                     }
+                    Button { showFlag = true } label: { Label("要約がおかしいと記録", systemImage: "flag") }
+                        .disabled(rec.transcript == nil)
                     Button("削除", role: .destructive) {
                         try? FileManager.default.removeItem(at: rec.fileURL)
+                        FeedbackStore.remove(rec.id)
                         ctx.delete(rec)
                     }
                 } label: { Image(systemName: "ellipsis.circle") }
             }
         }
-        .onAppear { routes = Summarizer.usableRoutes() }
+        .onAppear {
+            routes = Summarizer.usableRoutes()
+            feedback = FeedbackStore.loadCase(rec.id)
+        }
         .onChange(of: scenePhase) { _, p in if p == .active { routes = Summarizer.usableRoutes() } }
+        .sheet(isPresented: $showFlag, onDismiss: { feedback = FeedbackStore.loadCase(rec.id) }) {
+            FeedbackFlagSheet(rec: rec)
+        }
         .task(id: rec.fileName) {
             let url = rec.fileURL
             level = await Task.detached(priority: .utility) { AudioLevel.measure(url) }.value
@@ -417,7 +440,7 @@ struct DetailView: View {
         do {
             let route = try pickRoute(tapped) { routes = $0 }
             // 表示する前に端末内モデルで見直す
-            let result = try await Summarizer.reviewOrKeep(Summarizer.summarize(t, route: route))
+            let result = try await Summarizer.reviewOrKeep(Summarizer.summarize(rec.summaryInput ?? t, route: route))
             // 削除された録音や、待つ間に文字起こし直された録音には書かない
             guard rec.isAlive, rec.transcript == t else { return }
             rec.summary = result.labeled
@@ -543,6 +566,15 @@ struct SettingsView: View {
                     Text("要約")
                 } footer: {
                     Text("自動の要約と振り返りはここで選んだ経路を使います。両方使えるときは、録音の詳細画面と振り返りでも要約のたびに選べます。")
+                }
+                Section {
+                    NavigationLink { FeedbackExportView() } label: {
+                        Label("改善用データを書き出す", systemImage: "square.and.arrow.up.on.square")
+                    }
+                } header: {
+                    Text("改善用データ")
+                } footer: {
+                    Text("録音の詳細画面で「要約がおかしい」と記録した録音、声の種類の印を付けた録音、振り返りを直した記録、決定事項・TODO の一覧を直した記録、要約の指示をまとめて書き出します。端末の外へは、書き出して共有したときだけ出ます。")
                 }
                 Section {
                     Picker("送信先", selection: $provider) {
@@ -701,6 +733,8 @@ struct DayReflectionView: View {
         guard let current = text else { return }
         let updated = ReflectionSections.editingLine(in: current, section: item.section, line: item.line, to: value)
         text = updated
+        FeedbackStore.logReflectionEdit(Feedback.ReflectionEdit(
+            day: ReflectionStore.key(for: day), editedAt: Date(), before: item.text, after: value))
         let saved = ReflectionStore.load(day)
         ReflectionStore.save(updated, for: day, recordingCount: saved?.recordingCount ?? items.count,
                              latestStart: saved?.latestStart ?? items.map(\.startedAt).max())
@@ -796,7 +830,7 @@ struct DayReflectionView: View {
                 } else if let t = r.transcript {
                     progress = "録音を要約中 \(i + 1) / \(targets.count)"
                     do {
-                        let result = try await Summarizer.reviewOrKeep(Summarizer.summarize(t, route: route))
+                        let result = try await Summarizer.reviewOrKeep(Summarizer.summarize(r.summaryInput ?? t, route: route))
                         s = result.text
                         // 削除された録音や、待つ間に文字起こし直された録音には保存しない
                         if r.isAlive, r.transcript == t {

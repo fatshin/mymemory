@@ -62,10 +62,10 @@ enum AppleSpeech {
         return module
     }
 
-    /// 16kHz・モノラルの音声を文字起こしする。確定した文を、出てきた順に改行でつなぐ。
+    /// 16kHz・モノラルの音声を文字起こしする。確定した文を、出てきた順に区間 (秒) 付きで返す。
     /// - Parameter onSeconds: 確定した文の終わりの位置 (秒)。進み具合の表示に使う。
     static func transcribe(samples: [Float], sampleRate: Double = 16_000, module: SpeechTranscriber,
-                           onSeconds: (@Sendable (Double) -> Void)? = nil) async throws -> String {
+                           onSeconds: (@Sendable (Double) -> Void)? = nil) async throws -> [Feedback.Piece] {
         guard let target = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
             throw Unavailable(message: "iOS 標準の音声認識に渡す音声の形式を決められません")
         }
@@ -73,11 +73,13 @@ enum AppleSpeech {
         let analyzer = SpeechAnalyzer(modules: [module])
         // 結果は解析と並行して受け取る。受け取り口は解析を始める前に取っておく (取りこぼさないように)
         let results = module.results
-        let collector = Task { () throws -> [String] in
-            var parts: [String] = []
+        let collector = Task { () throws -> [Feedback.Piece] in
+            var parts: [Feedback.Piece] = []
             for try await r in results where r.isFinal {
                 let text = String(r.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty { parts.append(text) }
+                if !text.isEmpty {
+                    parts.append(Feedback.Piece(text: text, start: r.range.start.seconds, end: r.range.end.seconds))
+                }
                 onSeconds?(r.range.end.seconds)
             }
             return parts
@@ -98,7 +100,7 @@ enum AppleSpeech {
             throw error
         }
         try Task.checkCancellation()
-        return try await collector.value.joined(separator: "\n")
+        return try await collector.value
     }
 
     /// 音声を区切り、認識に渡す形式へ変換する。

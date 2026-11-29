@@ -160,10 +160,12 @@ enum Summarizer {
     private static func summarizeOnce(_ transcript: String, route: SummaryRoute, extra: String, base: String) async throws -> Result {
         switch route {
         case .onDevice:
-            return Result(text: try await OnDeviceSummarizer.summarize(transcript, extra: extra, base: base), route: route)
+            let text = try await OnDeviceSummarizer.summarize(transcript, extra: extra, base: base)
+            return Result(text: Feedback.strippingVoiceMarks(text), route: route)
         case .remote:
             let name = provider.displayName
-            return Result(text: try await remoteSummarize(transcript, extra: extra, base: base), route: route, providerName: name)
+            let text = try await remoteSummarize(transcript, extra: extra, base: base)
+            return Result(text: Feedback.strippingVoiceMarks(text), route: route, providerName: name)
         }
     }
 

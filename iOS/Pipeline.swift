@@ -562,6 +562,7 @@ final class Pipeline: NSObject, ObservableObject {
                 }
                 rec.transcript = text
                 rec.rawTranscript = raw
+                FeedbackStore.saveSegments(result.pieces, for: rec.id)
                 rec.needsProofread = !text.isEmpty && !proofreadDone
                 // 文字が残らなかった理由を見えるようにする (文字起こしに成功した見た目にしない)
                 rec.errorMessage = result.text.isEmpty ? result.emptyReason : nil
@@ -724,7 +725,7 @@ final class Pipeline: NSObject, ObservableObject {
                         }
                         continue
                     }
-                    draft = try await Summarizer.summarize(t, route: route)
+                    draft = try await Summarizer.summarize(rec.summaryInput ?? t, route: route)
                 }
                 // 表示する前に端末内モデルで見直す。混雑で見直せなければ、要約を持ったまま次の機会に回す
                 let result: Summarizer.Result
@@ -828,6 +829,8 @@ final class Transcriber: @unchecked Sendable {
         let level: AudioLevel?
         /// 無音と判定して Whisper を呼ばなかった。
         let skippedSilent: Bool
+        /// 認識結果の区切りと区間ごとの元の音量 (改善用データ。声の種類の印を付ける単位)。
+        var pieces: [Feedback.Piece] = []
 
         var emptyReason: String {
             let db = level.map { " (最大音量 \(Int($0.peakDBFS)) dBFS)" } ?? ""
@@ -856,17 +859,22 @@ final class Transcriber: @unchecked Sendable {
         let level = AudioLevel.measure(URL(fileURLWithPath: audioPath))
         if let level, level.isSilent { return Output(text: "", level: level, skippedSilent: true) }
         // 小さい声を持ち上げた音声を、選んだ仕組みに渡す (無音の判定は上で元の音量で済ませている)
-        let samples = AudioGain.normalized(try AudioProcessor.loadAudioAsFloatArray(fromPath: audioPath))
+        // 区間ごとの元の音量を後で測れるよう、持ち上げる倍率を先に求める (元の音声を持ち続けるとメモリが倍になる)
+        let (samples, gain): ([Float], Float) = try {
+            let raw = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioPath)
+            return (AudioGain.normalized(raw), AudioGain.gain(for: raw))
+        }()
         if TranscriptionEngine.current == .apple {
             do {
                 // 認識データの確認・取得 (初回だけ通信) を済ませてから「文字起こし中」にする
                 let module = try await AppleSpeech.makeTranscriber()
                 onReady?()
-                let text = try await AppleSpeech.transcribe(samples: samples, module: module) { seconds in
+                let pieces = try await AppleSpeech.transcribe(samples: samples, module: module) { seconds in
                     onWindow?(Int(seconds / 30))
                 }
-                let segments = text.components(separatedBy: "\n").map { TranscriptCleaner.Segment(text: $0) }
-                return Output(text: TranscriptCleaner.clean(segments), level: level, skippedSilent: false)
+                let segments = pieces.map { TranscriptCleaner.Segment(text: $0.text) }
+                return Output(text: TranscriptCleaner.clean(segments), level: level, skippedSilent: false,
+                              pieces: Feedback.withLevels(pieces, samples: samples, gain: gain))
             } catch is AppleSpeech.Unavailable {
                 // 日本語に対応していない端末では Whisper で続ける
             }
@@ -909,10 +917,14 @@ final class Transcriber: @unchecked Sendable {
             }
             return nil  // 続行 (取り消しは Task の取り消しで効く)
         }
-        let segments = results.flatMap(\.segments).map {
-            TranscriptCleaner.Segment(text: $0.text)
-        }
-        return Output(text: TranscriptCleaner.clean(segments), level: level, skippedSilent: false)
+        let raw = results.flatMap(\.segments)
+        let segments = raw.map { TranscriptCleaner.Segment(text: $0.text) }
+        let pieces = raw.map {
+            Feedback.Piece(text: TranscriptCleaner.clean([TranscriptCleaner.Segment(text: $0.text)]),
+                           start: Double($0.start), end: Double($0.end))
+        }.filter { !$0.text.isEmpty }
+        return Output(text: TranscriptCleaner.clean(segments), level: level, skippedSilent: false,
+                      pieces: Feedback.withLevels(pieces, samples: samples, gain: gain))
     }
 }
 

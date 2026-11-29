@@ -41,7 +41,7 @@ final class SummaryPromptHeadingTests: XCTestCase {
 /// 書き換えられる指示は、一覧と台帳が読む見出しを残した文だけ保存する。
 final class EditablePromptTests: XCTestCase {
     private let prompt = SummaryPrompt.Editable(key: "test.editablePrompt.\(UUID().uuidString)", defaultText: SummaryPrompt.final,
-                                                requiredHeadings: SummaryPrompt.requiredHeadings, maxChars: 900)
+                                                requiredHeadings: SummaryPrompt.requiredHeadings, maxChars: SummaryPrompt.base.maxChars)
 
     override func tearDown() { prompt.reset() }
 
