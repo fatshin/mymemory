@@ -12,6 +12,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install XcodeGen
         run: brew install xcodegen
+      - name: Cache bundled Whisper model
+        uses: actions/cache@v4
+        with:
+          path: Models
+          key: whisper-model-${{ hashFiles('scripts/fetch-whisper-model.sh') }}
+      - name: Fetch bundled Whisper model
+        run: zsh scripts/fetch-whisper-model.sh
       - name: Generate project
         run: xcodegen generate
       - name: Write App Store Connect API key

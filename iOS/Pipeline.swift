@@ -22,55 +22,11 @@ final class Pipeline: NSObject, ObservableObject {
 
     private let context: ModelContext
     private let transcriber = Transcriber()
-    /// 準備ができた文字起こしの仕組み。切り替えたら読み込みの表示をやり直す。
-    private var loadedEngine: TranscriptionEngine?
-    private var modelLoaded: Bool {
-        get { loadedEngine == TranscriptionEngine.current }
-        set { loadedEngine = newValue ? TranscriptionEngine.current : nil }
-    }
-    /// 一度でもモデルを取得・ロードできたか。再起動後も保持し、取得済みなら BG 起動で通信を要求しない。
-    nonisolated private static let modelFolderKey = "modelFolderRelative"
-    /// コンテナのパスはアプリ更新で変わりうるため、Documents からの相対パスで保存する。
-    nonisolated static func savedModelFolder() -> String? {
-        if let rel = UserDefaults.standard.string(forKey: modelFolderKey) {
-            let path = URL.documentsDirectory.appending(path: rel).path
-            if isModelFolder(path) { return path }
-        }
-        // 場所を覚えていなくても (記録の失敗・パスの表記揺れ)、取得済みのモデルがあれば使い、場所を覚え直す
-        // (覚えていないと、起動のたびに取得処理から始めてしまう)
-        guard let found = downloadedModelFolder() else { return nil }
-        rememberModelFolder(URL(fileURLWithPath: found))
-        return found
-    }
-
-    /// WhisperKit が既定で取得する場所 (Documents/huggingface/models/argmaxinc/whisperkit-coreml/<モデル名>) を探す。
-    nonisolated static func downloadedModelFolder() -> String? {
-        let repo = URL.documentsDirectory.appending(path: "huggingface/models/argmaxinc/whisperkit-coreml")
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: repo.path) else { return nil }
-        return names.filter { $0.hasSuffix(modelName) }.map { repo.appending(path: $0).path }.first(where: isModelFolder)
-    }
-
-    /// 取得が途中で止まったフォルダは使わない (重いエンコーダとデコーダが揃っているときだけ)。
-    nonisolated static func isModelFolder(_ path: String) -> Bool {
-        ["AudioEncoder", "TextDecoder"].allSatisfy { name in
-            ["mlmodelc", "mlpackage"].contains {
-                FileManager.default.fileExists(atPath: (path as NSString).appendingPathComponent("\(name).\($0)"))
-            }
-        }
-    }
-
-    /// 取得・ロードできたモデルの場所を、Documents からの相対パスで覚える (/private の有無などの表記の違いをならす)。
-    nonisolated static func rememberModelFolder(_ folder: URL) {
-        let docs = URL.documentsDirectory.resolvingSymlinksInPath().path
-        let path = folder.resolvingSymlinksInPath().path
-        guard path.hasPrefix(docs + "/") else { return }
-        UserDefaults.standard.set(String(path.dropFirst(docs.count)), forKey: modelFolderKey)
-    }
-    /// 文字起こしに通信が要らないか。iOS 標準の音声認識は認識データを iOS が管理するため、取得済みとみなす。
-    private var modelOnDisk: Bool {
-        TranscriptionEngine.current == .apple ? AppleSpeech.installedOnce : Self.savedModelFolder() != nil
-    }
-    /// モデル取得失敗の連続回数。上限で自動再試行を止め、通知のたびの再ダウンロードを防ぐ。
+    /// 文字起こしのモデルを読み込み済みか (読み込み中の表示を出すかの判断に使う)。読み込んだら解放しない。
+    private var modelLoaded = false
+    /// 前面に来たときの先読み (1 本だけ)。
+    private var preloadTask: Task<Void, Never>?
+    /// モデルの読み込み失敗の連続回数。上限で自動再試行を止め、通知のたびに読み込み直すのを防ぐ。
     private var modelLoadFailures = 0
     private static let maxModelLoadFailures = 3
     private var queue: [UUID] = [] { didSet { pendingCount = queue.count } }
@@ -106,7 +62,10 @@ final class Pipeline: NSObject, ObservableObject {
     /// 前面に来たら、保留の文字起こしと要約の無い録音の処理を始める。
     func setForeground(_ active: Bool) {
         foregroundActive = active
-        if active { RecorderEventStore.requestAuthorization() }
+        if active {
+            RecorderEventStore.requestAuthorization()
+            preloadModel()
+        }
         guard active else {
             if queue.isEmpty { scheduleIfSummariesPending() }
             return
@@ -128,7 +87,7 @@ final class Pipeline: NSObject, ObservableObject {
     /// 背景では通常の電力判定で 1 件ごとに確かめ、条件を外れたら止まる。
     /// アプリを開いている間に届いた録音も対象にするため、1 件ごとの文字起こしの前にも呼ぶ (申請は前面でしか通らない)。
     private func continueInBackgroundIfCheap() {
-        guard continuedRegistered, modelOnDisk, progressSink == nil, !continuedRequested, !userRun.isActive,
+        guard continuedRegistered, progressSink == nil, !continuedRequested, !userRun.isActive,
               !queue.isEmpty, UIApplication.shared.applicationState == .active else { return }
         guard canTranscribeNow(userInitiated: false) else {
             continuedNote = "電池残量が\(Int(PowerPolicy.minimumLevelOnBattery * 100))%未満のため、画面を閉じると文字起こしは止まります (充電すると再開)"
@@ -148,8 +107,57 @@ final class Pipeline: NSObject, ObservableObject {
         UIApplication.shared.applicationState != .background || progressSink != nil || activeProcessing != nil
     }
 
-    /// 日本語向け。モデル名はWhisperKit側の対応表に依存 (要確認)。
-    nonisolated static let modelName = "large-v3-v20240930_626MB"
+    /// アプリに同梱した Whisper のモデル (large-v3 turbo、量子化済み)。アプリの更新でだけ入れ替える。
+    /// 版は scripts/fetch-whisper-model.sh で固定し、ビルド前の確認で同梱されていることを確かめる。
+    nonisolated static let modelName = "openai_whisper-large-v3-v20240930_626MB"
+    nonisolated static var bundledModelRoot: URL? {
+        Bundle.main.url(forResource: "Models", withExtension: nil)?.appending(path: "WhisperKit")
+    }
+
+    /// 以前の版が Documents に取得したモデル (約630MB) とトークナイザ。同梱のモデルを読み込めたら消す。
+    nonisolated static func removeDownloadedModels() {
+        let old = URL.documentsDirectory.appending(path: "huggingface")
+        if FileManager.default.fileExists(atPath: old.path) { try? FileManager.default.removeItem(at: old) }
+        UserDefaults.standard.removeObject(forKey: "modelFolderRelative")
+        UserDefaults.standard.removeObject(forKey: "transcriptionEngine")
+        UserDefaults.standard.removeObject(forKey: "appleSpeechInstalled")
+    }
+
+    /// 読み込み中・読み込めなかったときの表示 (読み込めたら「準備完了」に戻す対象)。
+    private static let modelLoadingTexts: Set<String> = [
+        "未ロード", "文字起こしモデルを読み込み中…", "文字起こしモデルを読み込めません (録音が届くと再試行)",
+        "モデルの読み込み待ち", "モデルを読み込めません (再文字起こしで再試行)",
+    ]
+
+    /// モデルを読み込めた。古い取得先を消す (1 回だけ)。
+    private func didLoadModel() {
+        guard !modelLoaded else { return }
+        modelLoaded = true
+        modelLoadFailures = 0
+        Task.detached(priority: .utility) { Pipeline.removeDownloadedModels() }
+    }
+
+    /// 文字起こしのモデルを先に読み込んでおく (読み込んだら解放しない)。前面に来たときだけ呼ぶ
+    /// (Watch からの受信で背景のまま起こされるたびに読み込むと電力を使うため。背景では文字起こしの直前に読み込む)。
+    func preloadModel() {
+        guard !modelLoaded, preloadTask == nil, modelLoadFailures < Self.maxModelLoadFailures else { return }
+        if Self.modelLoadingTexts.contains(modelStatus) { modelStatus = "文字起こしモデルを読み込み中…" }
+        let transcriber = transcriber
+        preloadTask = Task { [weak self] in
+            let ok = (try? await transcriber.loadModel()) != nil
+            guard let self else { return }
+            self.preloadTask = nil
+            if ok {
+                self.didLoadModel()
+            } else {
+                // 前面に来るたびに数分の読み込みを繰り返さない (新しい録音が届くと数え直す)
+                self.modelLoadFailures += 1
+            }
+            if Self.modelLoadingTexts.contains(self.modelStatus) {
+                self.modelStatus = ok ? "準備完了" : "文字起こしモデルを読み込めません (録音が届くと再試行)"
+            }
+        }
+    }
 
     init(context: ModelContext) {
         self.context = context
@@ -352,9 +360,6 @@ final class Pipeline: NSObject, ObservableObject {
         continuedStarted = false
         if !continuedRegistered {
             continuedNote = "背景で続ける設定が無効なため、画面を開いたまま処理します"
-        } else if !modelOnDisk {
-            // モデルの取得中は進捗を報告できず、OS に停止とみなされて失効するため申請しない
-            continuedNote = "初回は文字起こし用のモデルを取得するため、画面を開いたまま処理します"
         } else if let reason = BackgroundTranscribe.submitContinued(pending: queue.count) {
             continuedNote = "背景実行を開始できないため、画面を開いたまま処理します (\(reason))"
         } else {
@@ -383,7 +388,7 @@ final class Pipeline: NSObject, ObservableObject {
             handle.markExpired()
             Task { @MainActor in
                 self?.userRun.clear()
-                BackgroundTranscribe.schedule(needsNetwork: !(self?.modelOnDisk ?? false))
+                BackgroundTranscribe.schedule(needsNetwork: false)
             }
             // 推論が取り消しにすぐ応じない場合に備え、猶予後に必ず完了を通知する
             Task {
@@ -447,7 +452,7 @@ final class Pipeline: NSObject, ObservableObject {
             Task { @MainActor in
                 if self?.activeProcessing === handle { self?.activeProcessing = nil }
                 if self?.progressSink == nil { task.cancel() }
-                BackgroundTranscribe.schedule(needsNetwork: !(self?.modelOnDisk ?? false))
+                BackgroundTranscribe.schedule(needsNetwork: false)
             }
             // 推論がキャンセルにすぐ応じない場合に備え、猶予後に必ず完了を通知する
             Task {
@@ -473,7 +478,7 @@ final class Pipeline: NSObject, ObservableObject {
         waitingForPower = false
         defer { busy = false }
         // 実行中にアプリが停止しても夜間の充電時に OS が再開できるよう、保留があるあいだ常に申請しておく
-        if !queue.isEmpty { BackgroundTranscribe.schedule(needsNetwork: !modelOnDisk) }
+        if !queue.isEmpty { BackgroundTranscribe.schedule(needsNetwork: false) }
         while !queue.isEmpty, !Task.isCancelled {
             if modelLoadFailures >= Self.maxModelLoadFailures { return }
             let forced = userRun.covers(queue.first) || foregroundRun
@@ -482,7 +487,7 @@ final class Pipeline: NSObject, ObservableObject {
                 modelStatus = forced
                     ? "電池残量が\(Int(PowerPolicy.minimumLevelUserInitiated * 100))%未満のため停止 (\(queue.count)件保留)"
                     : "充電待ち (\(queue.count)件保留)"
-                BackgroundTranscribe.schedule(needsNetwork: !modelOnDisk)
+                BackgroundTranscribe.schedule(needsNetwork: false)
                 // 文字起こしは充電待ちでも、済んだ分の要約は外部 API なら進められる (drain の後に別のタスクで行う)
                 return
             }
@@ -490,7 +495,7 @@ final class Pipeline: NSObject, ObservableObject {
             // 次にアプリを開いたとき、または充電中に OS が処理タスクを起動したときに続ける
             guard backgroundRunAllowed else {
                 modelStatus = "画面を開くと再開 (\(queue.count)件保留・充電中は自動で処理)"
-                BackgroundTranscribe.schedule(needsNetwork: !modelOnDisk)
+                BackgroundTranscribe.schedule(needsNetwork: false)
                 return
             }
             continueInBackgroundIfCheap()
@@ -511,12 +516,11 @@ final class Pipeline: NSObject, ObservableObject {
                 let minutes = max(1, Int((currentFileSeconds / 60).rounded(.up)))
                 let left = queue.count
                 // 読み込み中は経過時間を出す (止まって見えないように。アプリの更新直後は端末向けの準備で数分かかる)
-                let loading = modelLoaded ? nil : Task { @MainActor [weak self, onDisk = modelOnDisk] in
+                let loading = modelLoaded ? nil : Task { @MainActor [weak self] in
                     let start = Date()
                     while !Task.isCancelled {
                         let m = Int(Date().timeIntervalSince(start) / 60)
-                        let base = TranscriptionEngine.current == .apple ? "iOS 標準の音声認識を準備中"
-                            : onDisk ? "文字起こしモデルを読み込み中 (通信なし)" : "文字起こしモデルをダウンロード中 (初回のみ・約630MB)"
+                        let base = "文字起こしモデルを読み込み中 (アプリの更新後は端末向けの準備で数分かかる)"
                         self?.modelStatus = base + (m > 0 ? " \(m)分経過・画面を開いたままにしてください" : "…")
                         try? await Task.sleep(for: .seconds(20))
                     }
@@ -539,10 +543,7 @@ final class Pipeline: NSObject, ObservableObject {
                     }
                 }
                 loading?.cancel()
-                if !result.skippedSilent {
-                    modelLoaded = true
-                    modelLoadFailures = 0
-                }
+                if !result.skippedSilent { didLoadModel() }
                 modelStatus = "準備完了"
                 var text = result.text
                 var raw: String?
@@ -574,23 +575,23 @@ final class Pipeline: NSObject, ObservableObject {
                 currentFileSeconds = 0
                 reportProgress()
             } catch is ModelLoadError where Task.isCancelled {
-                // 時間切れ中の取得・ロード中断は失敗ではない
+                // 時間切れ中の読み込みの中断は失敗ではない
                 rec.statusRaw = "pending"
                 rec.attempts -= 1
                 queue.insert(rec.id, at: 0)
             } catch is ModelLoadError {
-                // モデルを取得できない (主に初回の通信不通)。録音の失敗ではないので、全件を failed にせず保留に戻す
+                // モデルを読み込めない (主にメモリ不足)。録音の失敗ではないので、全件を failed にせず保留に戻す
                 rec.statusRaw = "pending"
                 rec.attempts -= 1
                 queue.insert(rec.id, at: 0)
                 modelLoadFailures += 1
                 try? context.save()
                 if modelLoadFailures >= Self.maxModelLoadFailures {
-                    // 恒久的な失敗 (モデル名不一致・容量不足) で再試行を続けない。手動の再文字起こしかアプリ再起動で再開
-                    modelStatus = "モデル取得に失敗 (再文字起こしで再試行)"
+                    // 恒久的な失敗で再試行を続けない。手動の再文字起こしかアプリ再起動で再開
+                    modelStatus = "モデルを読み込めません (再文字起こしで再試行)"
                 } else {
-                    modelStatus = "モデル取得待ち"
-                    BackgroundTranscribe.schedule(needsNetwork: true)
+                    modelStatus = "モデルの読み込み待ち"
+                    BackgroundTranscribe.schedule(needsNetwork: false)
                 }
                 return
             } catch {
@@ -785,7 +786,7 @@ final class Pipeline: NSObject, ObservableObject {
             predicate: #Predicate { $0.statusRaw == "done" && $0.summary == nil && $0.transcript != nil && $0.transcript != "" })
         d.fetchLimit = 1
         guard let n = try? context.fetchCount(d), n > 0 else { return }
-        BackgroundTranscribe.schedule(needsNetwork: !modelOnDisk || route == .remote)
+        BackgroundTranscribe.schedule(needsNetwork: route == .remote)
     }
 
     /// 端末内モデルは充電中か、アプリを開いているあいだ (残量 20% 以上・低電力モードでない) だけ。外部 API は端末の負荷が小さいので電源を問わない (送信の許可は経路の判定で確認済み)。
@@ -824,9 +825,17 @@ extension Pipeline: WCSessionDelegate {
 }
 
 /// WhisperKit(非Sendable)を保持し、MainActorとの間では Sendable な値(パス/文字列)のみを受け渡す。
-/// 呼び出しは Pipeline の drainTask が直列化するため同時アクセスは発生しない (その前提で @unchecked Sendable)。
+/// 文字起こしは Pipeline の drainTask が直列化する。モデルの読み込みだけは前面の先読みと重なりうるため、
+/// 1 本の読み込みを皆で待つ (二重に読み込むとメモリが倍になり、OS に終了される)。
 final class Transcriber: @unchecked Sendable {
-    private var whisper: WhisperKit?
+    /// 読み込んだモデル。Task の結果として受け渡すための入れ物 (WhisperKit は Sendable でない)。
+    private final class Loaded: @unchecked Sendable {
+        let kit: WhisperKit
+        init(_ kit: WhisperKit) { self.kit = kit }
+    }
+    private let lock = NSLock()
+    /// 読み込み中または読み込み済みのモデル。読み込めたら解放しない (失敗したときだけ外して再試行できるようにする)。
+    private var loading: Task<Loaded, Error>?
 
     /// メル計算は既定で GPU を使うが、背景では GPU を使えない (専用 entitlement が必要で、非対応の端末もある)。
     /// 計算が軽いメルだけ CPU に固定し、重いエンコーダ・デコーダは既定 (ANE) のままにする。
@@ -844,6 +853,38 @@ final class Transcriber: @unchecked Sendable {
             let db = level.map { " (最大音量 \(Int($0.peakDBFS)) dBFS)" } ?? ""
             return skippedSilent ? "無音と判定したため文字起こししていません\(db)" : "音声を言葉として認識できませんでした\(db)"
         }
+    }
+
+    /// 同梱のモデルを読み込む (読み込み済みならそれを返す)。通信はしない。
+    /// 失敗は ModelLoadError にまとめる (録音そのものの失敗と区別して、保留に戻すため)。
+    @concurrent
+    func loadModel() async throws -> WhisperKit {
+        let task = lock.withLock { () -> Task<Loaded, Error> in
+            if let loading { return loading }
+            let t = Task.detached(priority: .userInitiated) { try await Self.loadBundled() }
+            loading = t
+            return t
+        }
+        do {
+            return try await task.value.kit
+        } catch {
+            lock.withLock { if loading == task { loading = nil } }
+            throw (error as? ModelLoadError) ?? ModelLoadError(underlying: error.localizedDescription)
+        }
+    }
+
+    private static func loadBundled() async throws -> Loaded {
+        guard let root = Pipeline.bundledModelRoot else {
+            throw ModelLoadError(underlying: "アプリにモデルが入っていません")
+        }
+        // トークナイザも同梱のもの (root/huggingface/models/openai/whisper-large-v3) を使う。
+        // tokenizerFolder を渡さないと Documents の古い取得先を探し、無ければ通信して取得するため
+        let kit = try await WhisperKit(WhisperKitConfig(
+            modelFolder: root.appending(path: Pipeline.modelName).path,
+            tokenizerFolder: root.appending(path: "huggingface"),
+            computeOptions: computeOptions, load: false, download: false))
+        try await kit.loadModels()
+        return Loaded(kit)
     }
 
     /// 句読点のある日本語を出すよう、書き方の手本として Whisper に渡す文。
@@ -866,51 +907,15 @@ final class Transcriber: @unchecked Sendable {
         // 無音ならモデルを読み込まずに終える (Whisper は無音から定型文を作るうえ、電力も使う)
         let level = AudioLevel.measure(URL(fileURLWithPath: audioPath))
         if let level, level.isSilent { return Output(text: "", level: level, skippedSilent: true) }
-        // 小さい声を持ち上げた音声を、選んだ仕組みに渡す (無音の判定は上で元の音量で済ませている)
+        // 小さい声を持ち上げた音声を Whisper に渡す (無音の判定は上で元の音量で済ませている)
         // 区間ごとの元の音量を後で測れるよう、持ち上げる倍率を先に求める (元の音声を持ち続けるとメモリが倍になる)
         let (samples, gain): ([Float], Float) = try {
             let raw = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioPath)
             return (AudioGain.normalized(raw), AudioGain.gain(for: raw))
         }()
-        if TranscriptionEngine.current == .apple {
-            do {
-                // 認識データの確認・取得 (初回だけ通信) を済ませてから「文字起こし中」にする
-                let module = try await AppleSpeech.makeTranscriber()
-                onReady?()
-                let pieces = try await AppleSpeech.transcribe(samples: samples, module: module) { seconds in
-                    onWindow?(Int(seconds / 30))
-                }
-                let segments = pieces.map { TranscriptCleaner.Segment(text: $0.text) }
-                return Output(text: TranscriptCleaner.clean(segments), level: level, skippedSilent: false,
-                              pieces: Feedback.withLevels(pieces, samples: samples, gain: gain))
-            } catch is AppleSpeech.Unavailable {
-                // 日本語に対応していない端末では Whisper で続ける
-            }
-        }
-        let w: WhisperKit
-        if let loaded = whisper {
-            w = loaded
-        } else {
-            do {
-                // init は取得のみ。CoreML のロードも同じ do 内で行い、失敗を ModelLoadError に含める
-                // 取得済みならフォルダを直接指定して通信なしで初期化する (init の取得処理は常に通信する)
-                let saved = Pipeline.savedModelFolder()
-                let created: WhisperKit
-                if let saved {
-                    created = try await WhisperKit(WhisperKitConfig(
-                        modelFolder: saved, computeOptions: Self.computeOptions, load: false, download: false))
-                } else {
-                    created = try await WhisperKit(WhisperKitConfig(
-                        model: Pipeline.modelName, computeOptions: Self.computeOptions))
-                }
-                try await created.loadModels()
-                if let folder = created.modelFolder { Pipeline.rememberModelFolder(folder) }
-                w = created
-            } catch {
-                throw ModelLoadError(underlying: error.localizedDescription)
-            }
-            whisper = w
-        }
+        let w = try await loadModel()
+        // 読み込みは共有のため取り消しで止めない (読み込み終えたモデルは次に使う)。待つ間に取り消されたら推論は始めない
+        try Task.checkCancellation()
         // chunkingStrategy: .vad は無音を捨てず、長尺音声を無音境界で分割するだけ (公式README)。
         // 推論量は減らず並列度が上がるため使わない。
         onReady?()
@@ -936,8 +941,8 @@ final class Transcriber: @unchecked Sendable {
     }
 }
 
-/// モデルの取得・ロードに失敗した。録音そのものの失敗とは区別して、保留として扱う。
+/// 同梱モデルの読み込みに失敗した。録音そのものの失敗とは区別して、保留として扱う。
 struct ModelLoadError: Error, LocalizedError {
     let underlying: String
-    var errorDescription: String? { "モデルを取得できません: \(underlying)" }
+    var errorDescription: String? { "モデルを読み込めません: \(underlying)" }
 }

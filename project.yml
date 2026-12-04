@@ -20,7 +20,27 @@ targets:
   MyMemory:
     type: application
     platform: iOS
-    sources: [iOS, Shared]
+    sources:
+      - iOS
+      - Shared
+      # 文字起こしのモデルはアプリに同梱し、アプリの更新でだけ入れ替える (scripts/fetch-whisper-model.sh で用意)
+      - path: Models
+        type: folder
+        buildPhase: resources
+    preBuildScripts:
+      - name: Check bundled Whisper model
+        basedOnDependencyAnalysis: false
+        script: |
+          # REVISION は取得スクリプトが全ファイルの照合を終えたときだけ書く。版が違えば取り直す
+          M="${SRCROOT}/Models/WhisperKit"
+          if ! grep -q "@[0-9a-f]*/openai_whisper-large-v3-v20240930_626MB$" "$M/REVISION" 2>/dev/null; then
+            echo "error: 同梱する Whisper のモデルが無いか版が違います。zsh scripts/fetch-whisper-model.sh を実行してください"
+            exit 1
+          fi
+          for f in AudioEncoder MelSpectrogram TextDecoder; do
+            [ -s "$M/openai_whisper-large-v3-v20240930_626MB/$f.mlmodelc/weights/weight.bin" ] || { echo "error: $f が欠けています。Models/WhisperKit/REVISION を消して取り直してください"; exit 1; }
+          done
+          [ -s "$M/huggingface/models/openai/whisper-large-v3/tokenizer.json" ] || { echo "error: トークナイザが欠けています"; exit 1; }
     dependencies:
       - package: WhisperKit
       - target: MyMemoryWatch

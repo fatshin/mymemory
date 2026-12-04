@@ -46,7 +46,7 @@ enum BackgroundTranscribe {
     }
 
     /// 保留分があるときに呼ぶ。同一 identifier の再申請は置き換えられる。
-    /// モデル未取得 (初回) のときだけ通信を要求する。取得済みなら通信なしで実行できる。
+    /// 文字起こしは同梱のモデルで通信なしに行う。通信を要求するのは外部 API で要約するときだけ。
     /// - Parameter earliest: これより前には起こさない。
     static func schedule(needsNetwork: Bool, earliest: Date? = nil) {
         let request = BGProcessingTaskRequest(identifier: identifier)

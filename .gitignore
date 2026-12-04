@@ -10,3 +10,6 @@ DerivedData/
 /.codegraph/
 
 __pycache__/
+
+# アプリに同梱する Whisper のモデル (scripts/fetch-whisper-model.sh で用意。大きいので git に入れない)
+/Models/
