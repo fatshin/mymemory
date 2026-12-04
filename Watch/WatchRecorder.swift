@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import UserNotifications
 import WatchConnectivity
 import WatchKit
 
@@ -20,6 +21,8 @@ final class WatchRecorder: NSObject, ObservableObject {
     /// 実機確認用: 最後に区間を送った時刻。
     @Published var lastChunkAt: Date?
     @Published var lastError: String?
+    /// 前回の録音がアプリの終了で止まっていたこと (開始で消える lastError とは別に、今回の起動中は出しておく)。
+    @Published var lastTermination: String?
 
     private let chunkSeconds: TimeInterval = 600
     /// これ未満かつ非充電なら録音を自動停止し、残りを転送する。
@@ -55,14 +58,81 @@ final class WatchRecorder: NSObject, ObservableObject {
 
     private let wc = WCSession.default
 
+    /// 録音中か (アプリが終了されたまま止まったことを、次の起動で見分けるために残す)。
+    static let recordingActiveKey = "recordingActive"
+    /// 録音が最後に動いていた時刻 (録音中は約 1 分ごとに更新する)。
+    nonisolated static let lastAliveKey = "recordingLastAliveAt"
+    /// iPhone へ送れていない状態の変化 (WCSession が有効になったら送る)。
+    private static let unsentEventsKey = "unsentRecorderEvents"
+
     override init() {
         super.init()
         // 未有効化だと batteryLevel が常に -1 になり、電池消費の実測が成立しない。
         WKInterfaceDevice.current().isBatteryMonitoringEnabled = true
+        noteTerminationIfNeeded()
         if WCSession.isSupported() {
             wc.delegate = self
             wc.activate()
         }
+    }
+
+    /// 録音中のまま終了していた (OS に終了された) なら、そのことを iPhone へ送る。
+    private func noteTerminationIfNeeded() {
+        let d = UserDefaults.standard
+        guard d.bool(forKey: Self.recordingActiveKey) else { return }
+        d.set(false, forKey: Self.recordingActiveKey)
+        let at = d.object(forKey: Self.lastAliveKey) as? Date ?? Date()
+        record(RecorderEvent(kind: .terminated, at: at, reason: "録音中にアプリが終了された"))
+        lastTermination = "前回の録音は \(at.formatted(date: .omitted, time: .shortened)) ごろにアプリの終了で止まっていました"
+    }
+
+    // MARK: - 状態の記録と通知
+
+    /// 状態の変化を iPhone へ送る。送れないときは残しておき、有効になったら送る。
+    private func record(_ event: RecorderEvent) {
+        var e = event
+        if wc.activationState == .activated { e.pending = wc.outstandingFileTransfers.count }
+        if wc.activationState == .activated {
+            wc.transferUserInfo(e.userInfo())
+        } else if let data = e.userInfo()[RecorderEvent.userInfoKey] as? Data {
+            var unsent = UserDefaults.standard.array(forKey: Self.unsentEventsKey) as? [Data] ?? []
+            unsent.append(data)
+            UserDefaults.standard.set(Array(unsent.suffix(50)), forKey: Self.unsentEventsKey)
+        }
+    }
+
+    private func flushUnsentEvents() {
+        guard wc.activationState == .activated,
+              let unsent = UserDefaults.standard.array(forKey: Self.unsentEventsKey) as? [Data], !unsent.isEmpty else { return }
+        UserDefaults.standard.removeObject(forKey: Self.unsentEventsKey)
+        for data in unsent { wc.transferUserInfo([RecorderEvent.userInfoKey: data]) }
+    }
+
+    private static let watchdogID = "recorder.watchdog"
+    private static let pausedID = "recorder.paused"
+    /// 区切り (10 分) を 2 回逃したら知らせる。区切りのたびに先送りするため、録音が続いていれば鳴らない。
+    /// アプリが終了されても、予約した通知は OS が鳴らす。
+    private static let watchdogSeconds: TimeInterval = 25 * 60
+    /// 一時停止したまま再開しないときに知らせるまでの時間。
+    private static let pausedNoticeSeconds: TimeInterval = 5 * 60
+
+    private func notify(id: String, after seconds: TimeInterval, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "録音"
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: id, content: content,
+                                            trigger: UNTimeIntervalNotificationTrigger(timeInterval: seconds, repeats: false))
+        UNUserNotificationCenter.current().add(request)
+    }
+
+    private func cancelNotices(_ ids: [String]) {
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
+    }
+
+    private func armWatchdog() {
+        notify(id: Self.watchdogID, after: Self.watchdogSeconds,
+               body: "録音が止まっている可能性があります。Watch のアプリを開くと再開します")
     }
 
     // MARK: - Control (利用者の操作と、アプリを開いたときの自動開始から呼ぶ)
@@ -75,11 +145,17 @@ final class WatchRecorder: NSObject, ObservableObject {
         // async 版: コールバックの隔離を継承する問題 (別スレッド呼び出しで実行時に落ちる) を避ける
         Task { @MainActor in
             defer { starting = false }
-            guard await AVAudioApplication.requestRecordPermission() else { lastError = "マイク権限なし"; return }
+            guard await AVAudioApplication.requestRecordPermission() else {
+                lastError = "マイク権限なし"
+                record(RecorderEvent(kind: .startFailed, at: Date(), reason: "マイクの許可が無い"))
+                return
+            }
             guard startCapture() else { return }
             sessionStart = Date()
             chunkCount = 0
             observeAudioSession()
+            // 録音を始めてから通知の許可を求める (許可の画面を待つ間に手首を下ろすと、背景からの開始として拒否されうるため)
+            Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) }
         }
     }
 
@@ -124,8 +200,11 @@ final class WatchRecorder: NSObject, ObservableObject {
         stop()
     }
 
-    func stop() {
+    func stop(kind: RecorderEvent.Kind = .stopped, reason: String? = nil) {
         guard isRecording || isPaused else { return }
+        cancelNotices([Self.watchdogID, Self.pausedID])
+        UserDefaults.standard.set(false, forKey: Self.recordingActiveKey)
+        record(RecorderEvent(kind: kind, at: Date(), reason: reason))
         autoResumeTask?.cancel()
         autoResumeTask = nil
         pauseReason = nil
@@ -164,7 +243,7 @@ final class WatchRecorder: NSObject, ObservableObject {
                 }
             }
             input.installTap(onBus: 0, bufferSize: 4096, format: format,
-                             block: Self.makeTap(writer: writer, onError: onError))
+                             block: Self.makeTap(writer: writer, alive: AliveStamp(), onError: onError))
             // 開始の途中で起きた経路変化も取りこぼさないよう、開始より前に購読する
             engineObserver = NotificationCenter.default.addObserver(
                 forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
@@ -178,6 +257,11 @@ final class WatchRecorder: NSObject, ObservableObject {
             self.engine = engine
             self.writer = writer
             isRecording = true
+            UserDefaults.standard.set(true, forKey: Self.recordingActiveKey)
+            UserDefaults.standard.set(Date(), forKey: Self.lastAliveKey)
+            record(RecorderEvent(kind: .started, at: Date()))
+            cancelNotices([Self.pausedID])
+            armWatchdog()
             return true
         } catch {
             if let o = engineObserver { NotificationCenter.default.removeObserver(o) }
@@ -187,15 +271,17 @@ final class WatchRecorder: NSObject, ObservableObject {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             // 実機確認用: バックグラウンドからの開始を拒否されたか (コード) を残す
             lastError = "録音を開始できません (\((error as NSError).code)): \(error.localizedDescription)"
+            record(RecorderEvent(kind: .startFailed, at: Date(), reason: "\((error as NSError).code) \(error.localizedDescription)"))
             return false
         }
     }
 
     /// tap は音声スレッドで呼ばれる。MainActor の隔離を継承させないよう、nonisolated で作る。
-    nonisolated private static func makeTap(writer: ChunkWriter,
+    nonisolated private static func makeTap(writer: ChunkWriter, alive: AliveStamp,
                                             onError: @escaping @Sendable (String) -> Void) -> AVAudioNodeTapBlock {
         { buffer, _ in
             do { try writer.append(buffer) } catch { onError(error.localizedDescription) }
+            alive.touch()
         }
     }
 
@@ -220,6 +306,11 @@ final class WatchRecorder: NSObject, ObservableObject {
         isRecording = false
         isPaused = true
         pauseReason = reason
+        UserDefaults.standard.set(false, forKey: Self.recordingActiveKey)
+        record(RecorderEvent(kind: .paused, at: Date(), reason: message))
+        cancelNotices([Self.watchdogID])
+        notify(id: Self.pausedID, after: Self.pausedNoticeSeconds,
+               body: "録音が一時停止したままです (\(message))。Watch のアプリを開くと再開します")
         lastError = reason.allowsAutoResume ? "\(message)。自動で再開します" : "\(message)。タップで再開"
         WKInterfaceDevice.current().play(.notification)
         // 中断は終了の通知を待つ。エンジン停止は前面に来たとき (checkEngine) にその場で再開する
@@ -326,10 +417,12 @@ final class WatchRecorder: NSObject, ObservableObject {
         let charging = device.batteryState == .charging || device.batteryState == .full
         let level = device.batteryLevel
         if !charging, level >= 0, level < lowBatteryStopLevel {
-            stop()
+            stop(kind: .batteryStop, reason: "電池\(Int(level * 100))%")
             lastError = "電池\(Int(level * 100))%のため停止"
             device.play(.failure)
+            return
         }
+        armWatchdog()  // 区切りのたびに先送りする (録音が続いていれば鳴らない)
     }
 
     /// 送れずに残った区間 (WCSession 未有効・転送失敗) を送り直す。転送中のものは除く。
@@ -394,7 +487,10 @@ extension WatchRecorder: WCSessionDelegate {
                              activationDidCompleteWith activationState: WCSessionActivationState,
                              error: Error?) {
         guard activationState == .activated else { return }
-        Task { @MainActor in self.resendLeftovers() }
+        Task { @MainActor in
+            self.flushUnsentEvents()
+            self.resendLeftovers()
+        }
     }
 
     nonisolated func session(_ session: WCSession,
@@ -410,5 +506,18 @@ extension WatchRecorder: WCSessionDelegate {
             self.pendingTransfers = WCSession.default.outstandingFileTransfers.count
             if let error { self.lastError = "転送失敗: \(error.localizedDescription)" }
         }
+    }
+}
+
+/// 録音が動いていた最後の時刻を、約 1 分ごとに残す (音声スレッドから呼ぶ。毎回書くと電力を使うため間引く)。
+/// 呼ぶのは音声の tap だけ (1 つのスレッド) なので、ロックは要らない。
+final class AliveStamp: @unchecked Sendable {
+    private var last: TimeInterval = 0
+
+    func touch() {
+        let now = Date().timeIntervalSince1970
+        guard now - last >= 60 else { return }
+        last = now
+        UserDefaults.standard.set(Date(timeIntervalSince1970: now), forKey: WatchRecorder.lastAliveKey)
     }
 }

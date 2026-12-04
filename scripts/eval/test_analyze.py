@@ -67,3 +67,21 @@ def test_rejects_zip_with_escaping_path(tmp_path):
     except ValueError:
         return
     raise AssertionError("expected ValueError")
+
+
+def test_silent_and_event_sections(tmp_path):
+    d = make_export(tmp_path)
+    (d / "silent-recordings.json").write_text(json.dumps([
+        {"id": "1", "startedAt": "", "duration": 600, "message": "無音と判定したため文字起こししていません (最大音量 -52 dBFS)"},
+        {"id": "2", "startedAt": "", "duration": 600, "message": "無音と判定したため文字起こししていません (最大音量 -48 dBFS)"},
+        {"id": "3", "startedAt": "", "duration": 600, "message": "音声を言葉として認識できませんでした (最大音量 -20 dBFS)"},
+    ], ensure_ascii=False))
+    (d / "recorder-events.json").write_text(json.dumps([
+        {"kind": "started", "at": 1}, {"kind": "terminated", "at": 2}, {"kind": "terminated", "at": 3},
+        {"kind": "paused", "at": 4, "reason": "通話などで録音が中断されました"},
+    ], ensure_ascii=False))
+    manifest, cases, root = analyze.load_export(d)
+    text = analyze.report(manifest, cases, audio=False, root=root)
+    assert "無音 2件" in text and "認識できない 1件" in text
+    assert "中央値 -50 dBFS" in text
+    assert "アプリの終了 2回" in text and "ワークアウト" in text

@@ -21,6 +21,8 @@ import array
 import atexit
 import json
 import math
+import re
+from collections import Counter
 import shutil
 import statistics
 import subprocess
@@ -186,7 +188,54 @@ def remeasure(c: Case) -> list[float | None] | None:
     return out
 
 
-def report(manifest: dict, cases: list[Case], audio: bool) -> str:
+PEAK_RE = re.compile(r"最大音量 (-?\d+) dBFS")
+
+
+def silent_section(root: Path) -> list[str]:
+    """Recordings that ended up with no text: silent vs. unrecognized, and their peak levels."""
+    path = root / "silent-recordings.json"
+    if not path.exists():
+        return []
+    rows = json.loads(path.read_text())
+    lines = ["## 4. 文字が残らなかった録音 (直近 30 日)"]
+    if not rows:
+        return lines + ["ありません。", ""]
+    kinds = Counter("無音" if r["message"].startswith("無音") else "認識できない" if "認識" in r["message"] else "その他"
+                    for r in rows)
+    lines.append("- " + " / ".join(f"{k} {v}件" for k, v in kinds.most_common()))
+    for kind in ["無音", "認識できない"]:
+        peaks = [int(m.group(1)) for r in rows if (m := PEAK_RE.search(r["message"]))
+                 and (r["message"].startswith("無音") == (kind == "無音"))]
+        if len(peaks) >= 2:
+            q = statistics.quantiles(peaks, n=4)
+            lines.append(f"- {kind}の最大音量: 中央値 {statistics.median(peaks):.0f} dBFS / 四分位 {q[0]:.0f}〜{q[2]:.0f} ({len(peaks)}件)")
+    lines.append("- 無音の最大音量が -30 dBFS より大きい録音が多いなら、無音の判定が厳しすぎる。-50 dBFS より小さいなら、マイクが覆われているか本当に静か。")
+    return lines + [""]
+
+
+def events_section(root: Path) -> list[str]:
+    """How often the Watch recorder stopped, and why."""
+    path = root / "recorder-events.json"
+    if not path.exists():
+        return []
+    events = json.loads(path.read_text())
+    lines = ["## 5. Watch の録音が止まった記録"]
+    if not events:
+        return lines + ["記録がありません (この機能が入る前の Watch アプリか、まだ止まっていない)。", ""]
+    kinds = Counter(e["kind"] for e in events)
+    label = {"started": "開始・再開", "paused": "一時停止", "stopped": "停止ボタン", "batteryStop": "電池不足",
+             "terminated": "アプリの終了", "startFailed": "開始できず"}
+    lines.append("- " + " / ".join(f"{label.get(k, k)} {v}回" for k, v in kinds.most_common()))
+    reasons = Counter(e.get("reason") or "" for e in events if e["kind"] in ("paused", "startFailed"))
+    for r, n in reasons.most_common(5):
+        if r:
+            lines.append(f"  - {r}: {n}回")
+    if kinds.get("terminated", 0) > kinds.get("paused", 0):
+        lines.append("- アプリの終了で止まるのがいちばん多い。watchOS が背景のアプリを終了している。録音を続けるには、ワークアウトの仕組みで動かし続ける案を検討する。")
+    return lines + [""]
+
+
+def report(manifest: dict, cases: list[Case], audio: bool, root: Path | None = None) -> str:
     lines = ["# MyMemory 改善用データの分析", ""]
     lines.append(f"- 書き出し: {manifest.get('exported_at', '?')} / build {manifest.get('build', '?')} / "
                  f"文字起こし {manifest.get('transcription_engine', '?')}")
@@ -276,6 +325,9 @@ def report(manifest: dict, cases: list[Case], audio: bool) -> str:
         lines.append(c.transcript.strip()[:600] or "(なし)")
         lines.append("```")
         lines.append("")
+    if root is not None:
+        lines += silent_section(root)
+        lines += events_section(root)
     return "\n".join(lines)
 
 
@@ -285,8 +337,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--audio", action="store_true", help="re-measure loudness from exported audio (afconvert)")
     ap.add_argument("--out", type=Path, help="write the report here instead of stdout")
     args = ap.parse_args(argv)
-    manifest, cases, _ = load_export(args.export)
-    text = report(manifest, cases, args.audio)
+    manifest, cases, root = load_export(args.export)
+    text = report(manifest, cases, args.audio, root)
     if args.out:
         args.out.write_text(text)
     else:

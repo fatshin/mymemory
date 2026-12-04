@@ -106,6 +106,7 @@ final class Pipeline: NSObject, ObservableObject {
     /// 前面に来たら、保留の文字起こしと要約の無い録音の処理を始める。
     func setForeground(_ active: Bool) {
         foregroundActive = active
+        if active { RecorderEventStore.requestAuthorization() }
         guard active else {
             if queue.isEmpty { scheduleIfSummariesPending() }
             return
@@ -295,6 +296,7 @@ final class Pipeline: NSObject, ObservableObject {
         let rec = Recording(startedAt: startedAt, duration: duration, batteryLevel: battery, fileName: name)
         context.insert(rec)
         try? context.save()
+        RecorderEventStore.shared.chunkArrived(endingAt: startedAt.addingTimeInterval(max(0, duration)))
         enqueue(rec.id)
         modelLoadFailures = 0
         startDrain()
@@ -799,6 +801,12 @@ extension Pipeline: WCSessionDelegate {
                              error: Error?) {}
     nonisolated func sessionDidBecomeInactive(_ session: WCSession) {}
     nonisolated func sessionDidDeactivate(_ session: WCSession) { session.activate() }
+
+    /// Watch の録音の状態の変化 (始めた・止まった・終了されていた)。届くまで OS が持ち続ける。
+    nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
+        guard let event = RecorderEvent(userInfo: userInfo) else { return }
+        Task { @MainActor in RecorderEventStore.shared.append(event) }
+    }
 
     nonisolated func session(_ session: WCSession, didReceive file: WCSessionFile) {
         // file.fileURL はコールバック後に消える → 同期的に退避

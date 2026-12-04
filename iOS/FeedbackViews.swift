@@ -199,14 +199,14 @@ struct FeedbackExportView: View {
                 Toggle("音声ファイルも入れる", isOn: $includeAudio)
                     .onChange(of: includeAudio) { exported = nil }
             } footer: {
-                Text("音声を入れると、Mac で区間ごとの音量を測り直せます。ファイルは大きくなります。要約の指示と、決定事項・TODO の一覧を直した記録 (全録音分) も入ります。会話の内容が含まれるため、自分の Mac など信頼できる場所にだけ送ってください。")
+                Text("音声を入れると、Mac で区間ごとの音量を測り直せます。ファイルは大きくなります。要約の指示、決定事項・TODO の一覧を直した記録 (全録音分)、Watch の録音が止まった記録、直近 30 日の全録音の時刻と長さ (中身は含まない) も入ります。会話の内容が含まれるため、自分の Mac など信頼できる場所にだけ送ってください。")
             }
             Section {
                 if let exported {
                     ShareLink(item: exported) { Label("共有 (AirDrop など)", systemImage: "square.and.arrow.up") }
                 } else {
                     Button(working ? "まとめています…" : "書き出しファイルを作る") { Task { await build() } }
-                        .disabled(working || (targets.isEmpty && !FeedbackStore.hasReflectionEdits))
+                        .disabled(working)  // 記録が無くても、録音できていない時間帯と無音の一覧は書き出せる
                 }
                 if let error { Text(error).foregroundStyle(.red) }
             }
@@ -228,7 +228,22 @@ struct FeedbackExportView: View {
                                      transcript: $0.transcript, rawTranscript: $0.rawTranscript,
                                      summary: $0.summary, audio: $0.fileURL)
         }
-        let extra = Self.contextFiles()
+        var extra = Self.contextFiles()
+        // 無音・認識できなかった録音の一覧 (音量の分布で、無音の判定の下限と着け方の問題を見分ける)。中身は含めない
+        let cutoff = Date().addingTimeInterval(-30 * 24 * 3600)
+        let silent: [[String: Any]] = recordings.filter {
+            let m = $0.errorMessage ?? ""
+            return $0.startedAt > cutoff && (m.hasPrefix("無音と判定") || m.hasPrefix("音声を言葉として認識できません"))
+        }.map {
+            ["id": $0.id.uuidString, "startedAt": ISO8601DateFormatter().string(from: $0.startedAt),
+             "duration": $0.duration, "message": $0.errorMessage ?? ""]
+        }
+        extra["silent-recordings.json"] = try? JSONSerialization.data(withJSONObject: silent, options: [.prettyPrinted])
+        // 届いた録音の区間 (録音できていない時間帯を Mac でも求められるように)。中身は含めない
+        let spans: [[String: Any]] = recordings.filter { $0.startedAt > cutoff }.map {
+            ["startedAt": ISO8601DateFormatter().string(from: $0.startedAt), "duration": $0.duration]
+        }
+        extra["recording-spans.json"] = try? JSONSerialization.data(withJSONObject: spans, options: [.prettyPrinted])
         let audio = includeAudio
         do {
             exported = try await Task.detached(priority: .userInitiated) {
@@ -258,6 +273,7 @@ struct FeedbackExportView: View {
         var out: [String: Data] = [:]
         out["manifest.json"] = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
         out["todo-ledger.json"] = try? JSONEncoder().encode(TodoLedgerStore.shared.ledger)
+        out["recorder-events.json"] = RecorderEventStore.shared.exportData
         return out
     }
 }

@@ -523,6 +523,7 @@ struct SettingsView: View {
                 // 文字起こしの処理状況と充電待ちの操作。メイン画面からはここへ移した
                 Section("文字起こし") {
                     Label(pipeline.modelStatus, systemImage: "waveform")
+                    WatchStatusRow()
                     Picker("文字起こしに使う", selection: $engine) {
                         ForEach(TranscriptionEngine.allCases) { Text($0.displayName).tag($0) }
                     }
@@ -719,6 +720,20 @@ struct DayReflectionView: View {
     @State private var editing: EditingItem?
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var ledgerStore = TodoLedgerStore.shared
+    @ObservedObject private var recorderEvents = RecorderEventStore.shared
+
+    /// 録音していない時間帯 (届いた録音の区間と Watch の状態の変化から求める)。
+    private var gaps: [RecorderTimeline.Gap] {
+        let start = Calendar.current.startOfDay(for: day)
+        let end = min(Date(), Calendar.current.date(byAdding: .day, value: 1, to: start) ?? Date())
+        return RecorderTimeline.gaps(chunks: items.map { ($0.startedAt, $0.startedAt.addingTimeInterval(max(0, $0.duration))) },
+                                     events: recorderEvents.events, from: start, to: end)
+    }
+
+    /// 無音と判定した録音の数 (多ければ、マイクが覆われている可能性を伝える)。
+    private var silentCount: Int {
+        items.filter { ($0.errorMessage ?? "").hasPrefix("無音と判定") }.count
+    }
 
     /// 編集中の振り返りの項目 (節の番号・項目の番号は保存した本文の parse の並び)。
     private struct EditingItem: Identifiable {
@@ -770,6 +785,7 @@ struct DayReflectionView: View {
                                         "TODO": "決定事項・TODO の一覧で編集・削除すると、ここにも反映されます"])
                 }
                 if let error { Text(error).foregroundStyle(.red) }
+                RecordingGapsView(gaps: gaps, silentCount: silentCount)
                 VStack(alignment: .leading, spacing: 8) {
                     Label("タイムライン", systemImage: "list.bullet.rectangle").font(.headline)
                     Text(timeline.isEmpty ? "文字起こしなし" : timeline).font(.footnote).foregroundStyle(.secondary)
@@ -873,5 +889,62 @@ struct DayReflectionView: View {
         guard let r = s.range(of: "\n\n", options: .backwards),
               ReflectionSections.isRouteLabel(String(s[r.upperBound...])) else { return s }
         return String(s[..<r.lowerBound])
+    }
+}
+
+
+/// 1 日の中で録音していない時間帯と、その理由。無音の録音が多い日は着け方の案内も出す。
+struct RecordingGapsView: View {
+    let gaps: [RecorderTimeline.Gap]
+    let silentCount: Int
+    /// 無音の録音がこの数以上の日は、マイクが覆われている可能性を伝える。
+    static let silentTipCount = 3
+
+    var body: some View {
+        if !gaps.isEmpty || silentCount >= Self.silentTipCount {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("録音できていない時間", systemImage: "exclamationmark.bubble").font(.headline)
+                ForEach(Array(gaps.enumerated()), id: \.offset) { _, g in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(g.start.formatted(date: .omitted, time: .shortened))〜\(g.end.formatted(date: .omitted, time: .shortened)) (\(g.minutes)分)")
+                            .font(.subheadline.bold())
+                        Text(g.reason).font(.caption).foregroundStyle(g.intentional ? .secondary : Color.orange)
+                    }
+                }
+                if silentCount >= Self.silentTipCount {
+                    Text("この日は \(silentCount) 件の録音が無音と判定されました。袖の上から Watch を着けていると、マイクが覆われて声を拾えません。袖の外に出して着けてください。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 16))
+        }
+    }
+}
+
+/// 設定に出す Watch の録音の最新の状態 (最後に届いた状態の変化と、その時点の未送信の数)。
+struct WatchStatusRow: View {
+    @ObservedObject private var store = RecorderEventStore.shared
+
+    var body: some View {
+        if let e = store.last {
+            Label(text(e), systemImage: "applewatch").font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func text(_ e: RecorderEvent) -> String {
+        let when = e.at.formatted(date: .abbreviated, time: .shortened)
+        let state: String
+        switch e.kind {
+        case .started: state = "録音開始"
+        case .paused: state = "一時停止 (\(e.reason ?? ""))"
+        case .stopped: state = "停止ボタンで停止"
+        case .batteryStop: state = "電池不足で停止"
+        case .terminated: state = "アプリの終了で停止"
+        case .startFailed: state = "開始できず (\(e.reason ?? ""))"
+        }
+        let pending = e.pending.map { "・未送信 \($0)件" } ?? ""
+        return "Watch: \(when) \(state)\(pending)"
     }
 }

@@ -34,6 +34,9 @@ struct WatchContentView: View {
                     Text("最終送信 \(at.formatted(date: .omitted, time: .shortened))")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
+                if let note = recorder.lastTermination {
+                    Text(note).font(.caption2).foregroundStyle(.orange)
+                }
                 if let err = recorder.lastError {
                     Text(err).font(.caption2).foregroundStyle(.orange)
                 }
