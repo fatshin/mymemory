@@ -261,7 +261,7 @@ struct FeedbackExportView: View {
             "app_version": info["CFBundleShortVersionString"] as? String ?? "",
             "build": info["CFBundleVersion"] as? String ?? "",
             "exported_at": ISO8601DateFormatter().string(from: Date()),
-            "transcription_engine": "whisper",
+            "transcription_engine": TranscriptionEngine.current.rawValue,
             "whisper_model": Pipeline.modelName,
             "summary_prompt": SummaryPrompt.base.current,
             "summary_prompt_customized": SummaryPrompt.base.isCustomized,

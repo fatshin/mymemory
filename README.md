@@ -1,10 +1,10 @@
 # MyMemory
 
-Apple Watch で録音 → iPhone で端末内の文字起こし (日本語。WhisperKit + アプリに同梱した Whisper large-v3 turbo。通信せず、モデルはアプリの更新でだけ入れ替わる) → 端末内の要約 (Foundation Models)。外部 API での要約は、利用者が設定で許可したときだけ使う。
+Apple Watch で録音 → iPhone で端末内の文字起こし (日本語。既定は WhisperKit + アプリに同梱した Whisper large-v3 turbo で、通信せず、モデルはアプリの更新でだけ入れ替わる。設定で iOS 標準の SpeechAnalyzer に切り替え可。こちらは認識データを iOS が管理し、初回だけ通信する) → 端末内の要約 (Foundation Models)。外部 API での要約は、利用者が設定で許可したときだけ使う。
 
 ## 構成
 - `Watch/` : 録音 (AVAudioEngine を止めずに 10 分ごとにファイルを切り替え、`UIBackgroundModes: audio` で画面消灯中も継続) → WatchConnectivity 転送
-- `iOS/`   : 受信 → SwiftData 保存 → 文字起こし (WhisperKit。前面に来たときにモデルを先読みし、読み込んだら解放しない) → 要約 (既定は端末内。設定と要約のたびに端末内か外部 API かを選べる。外部 API は明示的な許可 + 疎通確認済みの API キーがあるときだけ、テキストのみ送信)。決定事項・TODO の一覧 (要約から抽出)、書き出し (Markdown)、初回同意、古い音声の自動削除 (任意)
+- `iOS/`   : 受信 → SwiftData 保存 → 文字起こし (Whisper / iOS 標準、`iOS/AppleSpeech.swift`。Whisper は前面に来たときにモデルを先読みし、読み込んだら解放しない。iOS 標準に切り替えると Whisper を手放す) → 要約 (既定は端末内。設定と要約のたびに端末内か外部 API かを選べる。外部 API は明示的な許可 + 疎通確認済みの API キーがあるときだけ、テキストのみ送信)。決定事項・TODO の一覧 (要約から抽出)、書き出し (Markdown)、初回同意、古い音声の自動削除 (任意)
 - `Shared/`: 転送メタデータキー、録音の区切り (`ChunkWriter`)
 - `project.yml`: XcodeGen 定義
 

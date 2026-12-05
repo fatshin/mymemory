@@ -512,6 +512,7 @@ struct SettingsView: View {
     /// 保存前の疎通確認の状態。確認に通るまで Keychain にも UserDefaults にも書かない。
     @State private var verifying = false
     @State private var saveError: String?
+    @State private var engine = TranscriptionEngine.current
     @State private var saveTask: Task<Void, Never>?
     @AppStorage(RetentionPolicy.key) private var retentionDays = 0
     @EnvironmentObject var pipeline: Pipeline
@@ -523,7 +524,13 @@ struct SettingsView: View {
                 Section("文字起こし") {
                     Label(pipeline.modelStatus, systemImage: "waveform")
                     WatchStatusRow()
-                    LabeledContent("文字起こしに使う", value: "Whisper large-v3 turbo (アプリに同梱)")
+                    Picker("文字起こしに使う", selection: $engine) {
+                        ForEach(TranscriptionEngine.allCases) { Text($0.displayName).tag($0) }
+                    }
+                    .onChange(of: engine) {
+                        TranscriptionEngine.current = engine  // 次の録音から使う
+                        pipeline.engineChanged()
+                    }
                     if let note = pipeline.continuedNote {
                         Label(note, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                     }

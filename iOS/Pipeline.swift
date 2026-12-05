@@ -4,6 +4,7 @@ import CoreML
 import SwiftData
 import UIKit
 import WatchConnectivity
+import Speech
 import WhisperKit
 
 /// 受信 -> 保存 -> 文字起こし(オンデバイス) の直列パイプライン。
@@ -22,8 +23,17 @@ final class Pipeline: NSObject, ObservableObject {
 
     private let context: ModelContext
     private let transcriber = Transcriber()
-    /// 文字起こしのモデルを読み込み済みか (読み込み中の表示を出すかの判断に使う)。読み込んだら解放しない。
-    private var modelLoaded = false
+    /// 準備ができた文字起こしの仕組み (読み込み中の表示を出すかの判断に使う)。Whisper は読み込んだら解放しない。
+    private var readyEngines: Set<TranscriptionEngine> = []
+    private var modelLoaded: Bool { readyEngines.contains(Self.effectiveEngine) }
+    /// 実際に使う仕組み。iOS 標準を選んでいても、端末が日本語に対応していなければ Whisper。
+    nonisolated static var effectiveEngine: TranscriptionEngine {
+        TranscriptionEngine.current == .apple && !AppleSpeech.unavailableOnDevice ? .apple : .whisper
+    }
+    /// 文字起こしに通信が要るか。Whisper は同梱のため要らない。iOS 標準は認識データを一度も入れていないときだけ要る。
+    private var transcriptionNeedsNetwork: Bool {
+        TranscriptionEngine.current == .apple && !AppleSpeech.installedOnce && !AppleSpeech.unavailableOnDevice
+    }
     /// 前面に来たときの先読み (1 本だけ)。
     private var preloadTask: Task<Void, Never>?
     /// モデルの読み込み失敗の連続回数。上限で自動再試行を止め、通知のたびに読み込み直すのを防ぐ。
@@ -87,7 +97,7 @@ final class Pipeline: NSObject, ObservableObject {
     /// 背景では通常の電力判定で 1 件ごとに確かめ、条件を外れたら止まる。
     /// アプリを開いている間に届いた録音も対象にするため、1 件ごとの文字起こしの前にも呼ぶ (申請は前面でしか通らない)。
     private func continueInBackgroundIfCheap() {
-        guard continuedRegistered, progressSink == nil, !continuedRequested, !userRun.isActive,
+        guard continuedRegistered, !transcriptionNeedsNetwork, progressSink == nil, !continuedRequested, !userRun.isActive,
               !queue.isEmpty, UIApplication.shared.applicationState == .active else { return }
         guard canTranscribeNow(userInitiated: false) else {
             continuedNote = "電池残量が\(Int(PowerPolicy.minimumLevelOnBattery * 100))%未満のため、画面を閉じると文字起こしは止まります (充電すると再開)"
@@ -119,8 +129,6 @@ final class Pipeline: NSObject, ObservableObject {
         let old = URL.documentsDirectory.appending(path: "huggingface")
         if FileManager.default.fileExists(atPath: old.path) { try? FileManager.default.removeItem(at: old) }
         UserDefaults.standard.removeObject(forKey: "modelFolderRelative")
-        UserDefaults.standard.removeObject(forKey: "transcriptionEngine")
-        UserDefaults.standard.removeObject(forKey: "appleSpeechInstalled")
     }
 
     /// 読み込み中・読み込めなかったときの表示 (読み込めたら「準備完了」に戻す対象)。
@@ -129,26 +137,46 @@ final class Pipeline: NSObject, ObservableObject {
         "モデルの読み込み待ち", "モデルを読み込めません (再文字起こしで再試行)",
     ]
 
-    /// モデルを読み込めた。古い取得先を消す (1 回だけ)。
-    private func didLoadModel() {
-        guard !modelLoaded else { return }
-        modelLoaded = true
+    /// 文字起こしの仕組みの準備ができた。Whisper を初めて読み込めたら古い取得先を消す。
+    private func didLoadModel(_ engine: TranscriptionEngine) {
+        guard !readyEngines.contains(engine) else { return }
+        readyEngines.insert(engine)
         modelLoadFailures = 0
-        Task.detached(priority: .utility) { Pipeline.removeDownloadedModels() }
+        if engine == .whisper { Task.detached(priority: .utility) { Pipeline.removeDownloadedModels() } }
     }
 
-    /// 文字起こしのモデルを先に読み込んでおく (読み込んだら解放しない)。前面に来たときだけ呼ぶ
+    /// 設定で文字起こしの仕組みを切り替えたとき。Whisper にしたら先読みし、iOS 標準にしたら Whisper を解放する
+    /// (使わないモデルで約600MBのメモリを持ち続けないため)。
+    func engineChanged() {
+        modelLoadFailures = 0
+        let whisper = Self.effectiveEngine == .whisper
+        transcriber.setWhisperWanted(whisper)
+        if whisper {
+            preloadModel()
+        } else {
+            // 先読み中なら、読み終えたところで手放される (途中で止めると、選び直したときに 2 本目を読み込むため)
+            readyEngines.remove(.whisper)
+            if Self.modelLoadingTexts.contains(modelStatus) { modelStatus = "準備完了" }
+        }
+    }
+
+    /// Whisper のモデルを先に読み込んでおく (読み込んだら解放しない)。前面に来たときだけ呼ぶ
     /// (Watch からの受信で背景のまま起こされるたびに読み込むと電力を使うため。背景では文字起こしの直前に読み込む)。
+    /// iOS 標準の音声認識を選んでいるときは読み込まない。
     func preloadModel() {
-        guard !modelLoaded, preloadTask == nil, modelLoadFailures < Self.maxModelLoadFailures else { return }
+        guard Self.effectiveEngine == .whisper, !modelLoaded, preloadTask == nil,
+              modelLoadFailures < Self.maxModelLoadFailures else { return }
         if Self.modelLoadingTexts.contains(modelStatus) { modelStatus = "文字起こしモデルを読み込み中…" }
         let transcriber = transcriber
         preloadTask = Task { [weak self] in
             let ok = (try? await transcriber.loadModel()) != nil
+            if ok { transcriber.releaseWhisper() }  // 選び続けていれば保持され、iOS 標準に切り替えていればここで手放される
             guard let self else { return }
             self.preloadTask = nil
+            // 読み込み中に iOS 標準へ切り替えたら、準備済みにしない
+            guard Self.effectiveEngine == .whisper else { return }
             if ok {
-                self.didLoadModel()
+                self.didLoadModel(.whisper)
             } else {
                 // 前面に来るたびに数分の読み込みを繰り返さない (新しい録音が届くと数え直す)
                 self.modelLoadFailures += 1
@@ -360,6 +388,9 @@ final class Pipeline: NSObject, ObservableObject {
         continuedStarted = false
         if !continuedRegistered {
             continuedNote = "背景で続ける設定が無効なため、画面を開いたまま処理します"
+        } else if transcriptionNeedsNetwork {
+            // 認識データの取得中は進捗を報告できず、OS に停止とみなされて失効するため申請しない
+            continuedNote = "初回は iOS 標準の音声認識データを取得するため、画面を開いたまま処理します"
         } else if let reason = BackgroundTranscribe.submitContinued(pending: queue.count) {
             continuedNote = "背景実行を開始できないため、画面を開いたまま処理します (\(reason))"
         } else {
@@ -388,7 +419,7 @@ final class Pipeline: NSObject, ObservableObject {
             handle.markExpired()
             Task { @MainActor in
                 self?.userRun.clear()
-                BackgroundTranscribe.schedule(needsNetwork: false)
+                BackgroundTranscribe.schedule(needsNetwork: self?.transcriptionNeedsNetwork ?? false)
             }
             // 推論が取り消しにすぐ応じない場合に備え、猶予後に必ず完了を通知する
             Task {
@@ -452,7 +483,7 @@ final class Pipeline: NSObject, ObservableObject {
             Task { @MainActor in
                 if self?.activeProcessing === handle { self?.activeProcessing = nil }
                 if self?.progressSink == nil { task.cancel() }
-                BackgroundTranscribe.schedule(needsNetwork: false)
+                BackgroundTranscribe.schedule(needsNetwork: self?.transcriptionNeedsNetwork ?? false)
             }
             // 推論がキャンセルにすぐ応じない場合に備え、猶予後に必ず完了を通知する
             Task {
@@ -478,7 +509,7 @@ final class Pipeline: NSObject, ObservableObject {
         waitingForPower = false
         defer { busy = false }
         // 実行中にアプリが停止しても夜間の充電時に OS が再開できるよう、保留があるあいだ常に申請しておく
-        if !queue.isEmpty { BackgroundTranscribe.schedule(needsNetwork: false) }
+        if !queue.isEmpty { BackgroundTranscribe.schedule(needsNetwork: transcriptionNeedsNetwork) }
         while !queue.isEmpty, !Task.isCancelled {
             if modelLoadFailures >= Self.maxModelLoadFailures { return }
             let forced = userRun.covers(queue.first) || foregroundRun
@@ -487,7 +518,7 @@ final class Pipeline: NSObject, ObservableObject {
                 modelStatus = forced
                     ? "電池残量が\(Int(PowerPolicy.minimumLevelUserInitiated * 100))%未満のため停止 (\(queue.count)件保留)"
                     : "充電待ち (\(queue.count)件保留)"
-                BackgroundTranscribe.schedule(needsNetwork: false)
+                BackgroundTranscribe.schedule(needsNetwork: transcriptionNeedsNetwork)
                 // 文字起こしは充電待ちでも、済んだ分の要約は外部 API なら進められる (drain の後に別のタスクで行う)
                 return
             }
@@ -495,7 +526,7 @@ final class Pipeline: NSObject, ObservableObject {
             // 次にアプリを開いたとき、または充電中に OS が処理タスクを起動したときに続ける
             guard backgroundRunAllowed else {
                 modelStatus = "画面を開くと再開 (\(queue.count)件保留・充電中は自動で処理)"
-                BackgroundTranscribe.schedule(needsNetwork: false)
+                BackgroundTranscribe.schedule(needsNetwork: transcriptionNeedsNetwork)
                 return
             }
             continueInBackgroundIfCheap()
@@ -520,7 +551,8 @@ final class Pipeline: NSObject, ObservableObject {
                     let start = Date()
                     while !Task.isCancelled {
                         let m = Int(Date().timeIntervalSince(start) / 60)
-                        let base = "文字起こしモデルを読み込み中 (アプリの更新後は端末向けの準備で数分かかる)"
+                        let base = Self.effectiveEngine == .apple ? "iOS 標準の音声認識を準備中"
+                            : "文字起こしモデルを読み込み中 (アプリの更新後は端末向けの準備で数分かかる)"
                         self?.modelStatus = base + (m > 0 ? " \(m)分経過・画面を開いたままにしてください" : "…")
                         try? await Task.sleep(for: .seconds(20))
                     }
@@ -543,7 +575,7 @@ final class Pipeline: NSObject, ObservableObject {
                     }
                 }
                 loading?.cancel()
-                if !result.skippedSilent { didLoadModel() }
+                if let used = result.engine { didLoadModel(used) }
                 modelStatus = "準備完了"
                 var text = result.text
                 var raw: String?
@@ -591,7 +623,7 @@ final class Pipeline: NSObject, ObservableObject {
                     modelStatus = "モデルを読み込めません (再文字起こしで再試行)"
                 } else {
                     modelStatus = "モデルの読み込み待ち"
-                    BackgroundTranscribe.schedule(needsNetwork: false)
+                    BackgroundTranscribe.schedule(needsNetwork: transcriptionNeedsNetwork)
                 }
                 return
             } catch {
@@ -836,6 +868,11 @@ final class Transcriber: @unchecked Sendable {
     private let lock = NSLock()
     /// 読み込み中または読み込み済みのモデル。読み込めたら解放しない (失敗したときだけ外して再試行できるようにする)。
     private var loading: Task<Loaded, Error>?
+    /// Whisper を選んでいるか。外れても、読み込み中・文字起こし中の間は手放さず、使い終わったときに手放す
+    /// (途中で手放すと、選び直したときに 2 本目を読み込み、メモリが倍になる)。
+    private var whisperWanted = Pipeline.effectiveEngine == .whisper
+    /// 読み込み・文字起こしで Whisper を使っている数。
+    private var whisperUsers = 0
 
     /// メル計算は既定で GPU を使うが、背景では GPU を使えない (専用 entitlement が必要で、非対応の端末もある)。
     /// 計算が軽いメルだけ CPU に固定し、重いエンコーダ・デコーダは既定 (ANE) のままにする。
@@ -846,6 +883,8 @@ final class Transcriber: @unchecked Sendable {
         let level: AudioLevel?
         /// 無音と判定して Whisper を呼ばなかった。
         let skippedSilent: Bool
+        /// 実際に使った仕組み (iOS 標準を選んでいても、使えない端末では Whisper になる)。無音で飛ばしたときは nil。
+        var engine: TranscriptionEngine?
         /// 認識結果の区切りと区間ごとの元の音量 (改善用データ。声の種類の印を付ける単位)。
         var pieces: [Feedback.Piece] = []
 
@@ -858,8 +897,10 @@ final class Transcriber: @unchecked Sendable {
     /// 同梱のモデルを読み込む (読み込み済みならそれを返す)。通信はしない。
     /// 失敗は ModelLoadError にまとめる (録音そのものの失敗と区別して、保留に戻すため)。
     @concurrent
+    /// 返したモデルを使い終えたら、必ず releaseWhisper() を呼ぶ (失敗して投げたときは呼ばない)。
     func loadModel() async throws -> WhisperKit {
         let task = lock.withLock { () -> Task<Loaded, Error> in
+            whisperUsers += 1
             if let loading { return loading }
             let t = Task.detached(priority: .userInitiated) { try await Self.loadBundled() }
             loading = t
@@ -868,7 +909,10 @@ final class Transcriber: @unchecked Sendable {
         do {
             return try await task.value.kit
         } catch {
-            lock.withLock { if loading == task { loading = nil } }
+            lock.withLock {
+                if loading == task { loading = nil }
+                whisperUsers -= 1
+            }
             throw (error as? ModelLoadError) ?? ModelLoadError(underlying: error.localizedDescription)
         }
     }
@@ -885,6 +929,27 @@ final class Transcriber: @unchecked Sendable {
             computeOptions: computeOptions, load: false, download: false))
         try await kit.loadModels()
         return Loaded(kit)
+    }
+
+    /// 読み込んだ Whisper を使い終えた。選んでいなければ、ここで手放す。
+    func releaseWhisper() {
+        lock.withLock {
+            whisperUsers -= 1
+            releaseIfUnwanted()
+        }
+    }
+
+    /// 設定で選んだ仕組みを伝える。iOS 標準にしたら、使っていない Whisper を手放す (約600MBのメモリを空ける)。
+    func setWhisperWanted(_ wanted: Bool) {
+        lock.withLock {
+            whisperWanted = wanted
+            releaseIfUnwanted()
+        }
+    }
+
+    /// lock の中で呼ぶ。
+    private func releaseIfUnwanted() {
+        if !whisperWanted, whisperUsers == 0 { loading = nil }
     }
 
     /// 句読点のある日本語を出すよう、書き方の手本として Whisper に渡す文。
@@ -907,13 +972,37 @@ final class Transcriber: @unchecked Sendable {
         // 無音ならモデルを読み込まずに終える (Whisper は無音から定型文を作るうえ、電力も使う)
         let level = AudioLevel.measure(URL(fileURLWithPath: audioPath))
         if let level, level.isSilent { return Output(text: "", level: level, skippedSilent: true) }
-        // 小さい声を持ち上げた音声を Whisper に渡す (無音の判定は上で元の音量で済ませている)
+        // 小さい声を持ち上げた音声を、選んだ仕組みに渡す (無音の判定は上で元の音量で済ませている)
         // 区間ごとの元の音量を後で測れるよう、持ち上げる倍率を先に求める (元の音声を持ち続けるとメモリが倍になる)
         let (samples, gain): ([Float], Float) = try {
             let raw = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioPath)
             return (AudioGain.normalized(raw), AudioGain.gain(for: raw))
         }()
+        if Pipeline.effectiveEngine == .apple {
+            do {
+                // 認識データの確認・取得 (初回だけ通信) を済ませてから「文字起こし中」にする
+                let module: SpeechTranscriber
+                do {
+                    module = try await AppleSpeech.makeTranscriber()
+                } catch let e as AppleSpeech.Unavailable {
+                    // 端末が日本語に対応していない。以後は通信を要求しない (下で Whisper に切り替える)
+                    UserDefaults.standard.set(true, forKey: AppleSpeech.unavailableKey)
+                    setWhisperWanted(true)  // 以後は Whisper を使い続けるので、使い終えても手放さない
+                    throw e
+                }
+                onReady?()
+                let pieces = try await AppleSpeech.transcribe(samples: samples, module: module) { seconds in
+                    onWindow?(Int(seconds / 30))
+                }
+                let segments = pieces.map { TranscriptCleaner.Segment(text: $0.text) }
+                return Output(text: TranscriptCleaner.clean(segments), level: level, skippedSilent: false,
+                              engine: .apple, pieces: Feedback.withLevels(pieces, samples: samples, gain: gain))
+            } catch is AppleSpeech.Unavailable {
+                // 日本語に対応していない端末・音声を渡せないときは、同梱の Whisper で続ける
+            }
+        }
         let w = try await loadModel()
+        defer { releaseWhisper() }
         // 読み込みは共有のため取り消しで止めない (読み込み終えたモデルは次に使う)。待つ間に取り消されたら推論は始めない
         try Task.checkCancellation()
         // chunkingStrategy: .vad は無音を捨てず、長尺音声を無音境界で分割するだけ (公式README)。
@@ -937,7 +1026,7 @@ final class Transcriber: @unchecked Sendable {
                            start: Double($0.start), end: Double($0.end))
         }.filter { !$0.text.isEmpty }
         return Output(text: TranscriptCleaner.clean(segments), level: level, skippedSilent: false,
-                      pieces: Feedback.withLevels(pieces, samples: samples, gain: gain))
+                      engine: .whisper, pieces: Feedback.withLevels(pieces, samples: samples, gain: gain))
     }
 }
 
