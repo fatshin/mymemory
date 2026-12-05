@@ -952,18 +952,6 @@ final class Transcriber: @unchecked Sendable {
         if !whisperWanted, whisperUsers == 0 { loading = nil }
     }
 
-    /// 句読点のある日本語を出すよう、書き方の手本として Whisper に渡す文。
-    /// 無音区間で手本をそのまま出すことがあるため、TranscriptCleaner.hallucinations にも入れている。
-    static let promptText = "以下は、日本語の会話の書き起こしです。"
-    private var cachedPromptTokens: [Int]?
-
-    private func promptTokens(_ w: WhisperKit) -> [Int]? {
-        if let cachedPromptTokens { return cachedPromptTokens }
-        guard let tokens = w.tokenizer?.encode(text: Self.promptText), !tokens.isEmpty else { return nil }
-        cachedPromptTokens = tokens
-        return tokens
-    }
-
     /// - Parameter onWindow: 30 秒ウィンドウが進むたびに、処理中のウィンドウ番号 (0 始まり) を渡す。
     @concurrent
     /// - Parameter onReady: モデルの準備ができ、文字起こしを始めるときに呼ぶ (無音で飛ばしたときは呼ばない)。
@@ -1011,7 +999,12 @@ final class Transcriber: @unchecked Sendable {
         var lastWindow = -1
         let results: [TranscriptionResult] = try await w.transcribe(
             audioArray: samples,
-            decodeOptions: DecodingOptions(language: "ja", skipSpecialTokens: true, promptTokens: promptTokens(w))
+            // 書き方の手本 (promptTokens) は渡さない。同梱のモデルと WhisperKit 0.18.0 では、手本を付けると
+            // 普通の声でも結果が空になる (2026-12-05、Mac で同じモデルを使って確認。手本なしなら句読点付きで出る)。
+            // 原因の見立て: 手本があると先読みの記憶 (prefill cache) が使われず、最初の語の確からしさの判定
+            // (firstTokenLogProbThreshold、既定 -1.5) が手本の先頭で行われて区間がすぐ終わる (TextDecoder.swift)。
+            // 確認は scripts/whisper-probe で行う
+            decodeOptions: DecodingOptions(language: "ja", skipSpecialTokens: true)
         ) { progress in
             if progress.windowId != lastWindow {
                 lastWindow = progress.windowId
