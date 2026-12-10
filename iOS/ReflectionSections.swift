@@ -118,6 +118,14 @@ extension ReflectionSections {
         return out.joined(separator: "\n")
     }
 
+    /// 振り返りの【決定事項】【TODO】は言い回しが変わり台帳と照合できないため、録音の項目 (台帳適用後) に差し替える。
+    static func overlayingLists(in text: String, todos: [String], decisions: [String]) -> String {
+        func body(_ items: [String]) -> String {
+            items.isEmpty ? "- なし" : items.map { "- " + $0 }.joined(separator: "\n")
+        }
+        return replacingSection("決定事項", in: replacingSection("TODO", in: text, with: body(todos)), with: body(decisions))
+    }
+
     /// 画面で 1 行ずつ編集・削除できる項目 (節の本文の空でない行)。`editingLine` の行番号はこの並びに対応する。
     static func items(of section: Section) -> [String] {
         section.body.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }

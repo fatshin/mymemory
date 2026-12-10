@@ -40,19 +40,10 @@ struct HomeSummary {
     /// 録音ごとの要約から未完了のやることを集める (recordings の並び順)。台帳を重ね、同じ文言は 1 件にまとめる。
     /// やることの出どころは録音の要約に一本化する (振り返りは言い回しを変えるため、文言で状態を照合できない)。
     static func openTodos(from recordings: [Recording], ledger: TodoLedger) -> [Todo] {
-        var seen = Set<String>()
-        var todos: [Todo] = []
-        for rec in recordings {
-            guard let s = rec.summary else { continue }
-            let context = ReflectionSections.overviewSentence(in: s)
-            for t in SummarySections.parse(s).todos {
-                // 未完了のものだけで重複をまとめる (新しい録音が完了でも、別に効く古い未完了は出す)
-                guard case .open(let display) = ledger.resolve(t, startedAt: rec.startedAt),
-                      seen.insert(TodoLedger.key(t)).inserted else { continue }
-                todos.append(Todo(recordingID: rec.id, time: rec.startedAt, text: display, original: t, context: context))
-            }
+        ledger.openTodos(recordings.map { (id: $0.id, startedAt: $0.startedAt, summary: $0.summary) }).map {
+            Todo(recordingID: $0.recordingID, time: $0.startedAt, text: $0.text, original: $0.original,
+                 context: ReflectionSections.overviewSentence(in: $0.summary))
         }
-        return todos
     }
 
     /// 録音ごとの決定事項に台帳 (削除・編集) を重ね、同じ文言は 1 つにまとめる (時刻順)。

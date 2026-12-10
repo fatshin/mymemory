@@ -153,6 +153,32 @@ struct TodoLedger: Codable, Equatable {
         }
     }
 
+    /// 未完了のやること 1 件。
+    struct OpenItem: Equatable {
+        let recordingID: UUID
+        let startedAt: Date
+        /// 表示する文言 (台帳で編集していれば編集後)。
+        let text: String
+        /// 要約に書かれていた元の文言。
+        let original: String
+        let summary: String
+    }
+
+    /// 録音ごとの要約から未完了のやることを集める (recordings の並び順)。台帳を重ね、同じ文言は 1 件にまとめる。
+    /// 最初の画面と PC への書き出し (日次) が同じ規則を使う。
+    func openTodos(_ recordings: [(id: UUID, startedAt: Date, summary: String?)]) -> [OpenItem] {
+        var seen = Set<String>()
+        return recordings.flatMap { r -> [OpenItem] in
+            guard let s = r.summary else { return [] }
+            return SummarySections.parse(s).todos.compactMap { t in
+                // 未完了のものだけで重複をまとめる (新しい録音が完了でも、別に効く古い未完了は出す)
+                guard case .open(let display) = resolve(t, startedAt: r.startedAt),
+                      seen.insert(Self.key(t)).inserted else { return nil }
+                return OpenItem(recordingID: r.id, startedAt: r.startedAt, text: display, original: t, summary: s)
+            }
+        }
+    }
+
     /// 要約の【決定事項】【TODO】に台帳を重ねた文 (完了は「[x] 」を付け、削除は消し、編集後の文言にする)。
     /// 決定事項は録音 (recording) が分かるときだけ重ねる。
     func overlay(summary: String, startedAt: Date, recording: UUID? = nil) -> String {

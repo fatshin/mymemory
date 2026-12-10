@@ -411,9 +411,11 @@ struct DetailView: View {
                     Button { showFlag = true } label: { Label("要約がおかしいと記録", systemImage: "flag") }
                         .disabled(rec.transcript == nil)
                     Button("削除", role: .destructive) {
+                        ExportSync.shared.recordDeletion(rec.id, startedAt: rec.startedAt)  // 書き出したファイルも次の同期で消す
                         try? FileManager.default.removeItem(at: rec.fileURL)
                         FeedbackStore.remove(rec.id)
                         ctx.delete(rec)
+                        SyncTrigger.shared.request()
                     }
                 } label: { Image(systemName: "ellipsis.circle") }
             }
@@ -445,6 +447,7 @@ struct DetailView: View {
             guard rec.isAlive, rec.transcript == t else { return }
             rec.summary = result.labeled
             try ctx.save()
+            SyncTrigger.shared.request()
             if !result.reviewed, OnDeviceSummarizer.isAvailable {
                 error = "端末内モデルで見直せなかったため、見直し前の要約を表示しています"
             }
@@ -611,6 +614,7 @@ struct SettingsView: View {
                 } footer: {
                     Text("オンにすると、「要約に使う」で外部APIを選んだとき、または端末内で要約できないときに、文字起こしテキストを\(provider.recipient)へ送ります。音声は送りません。APIキーは保存の前に、確認用の短い定型文 (文字起こしは含みません) と選んだモデル名を\(provider.recipient)へ送って接続を確かめ、成功したときだけこの端末のKeychainに保存します。送信先を変えると許可はオフに戻ります。「要約に使う」で外部APIを選んで保存すると、まだ要約の無い過去の録音も順に送ります。モデルの一覧を取得するときは、APIキーだけを\(provider.recipient)へ送ります。")
                 }
+                SyncSettingsSection()
                 Section {
                     Picker("古い音声を自動で削除", selection: $retentionDays) {
                         ForEach(RetentionPolicy.choices, id: \.self) { d in
@@ -621,7 +625,7 @@ struct SettingsView: View {
                 } header: {
                     Text("プライバシーと容量")
                 } footer: {
-                    Text("録音と文字起こしはこの端末内に保存します。自動削除で消すのは文字起こし済みの音声だけで、文字起こしと要約は残ります。録音は詳細画面のメニューから個別に削除できます。")
+                    Text("録音と文字起こしはこの端末内に保存します (PC との連携を設定すると、文字起こしと要約は選んだフォルダにも書き出します)。自動削除で消すのは文字起こし済みの音声だけで、文字起こしと要約は残ります。録音は詳細画面のメニューから個別に削除できます。")
                 }
                 Section {
                     Link("プライバシーポリシー", destination: AppLinks.privacy)
@@ -756,17 +760,16 @@ struct DayReflectionView: View {
         let saved = ReflectionStore.load(day)
         ReflectionStore.save(updated, for: day, recordingCount: saved?.recordingCount ?? items.count,
                              latestStart: saved?.latestStart ?? items.map(\.startedAt).max())
+        SyncTrigger.shared.request()
         editing = nil
     }
 
     /// 振り返りの【決定事項】【TODO】は言い回しが変わり台帳と照合できないため、その日の録音の項目 (台帳適用後) に差し替える。
     private func dayReflectionText(_ text: String) -> String {
-        let todos = HomeSummary.openTodos(from: items, ledger: ledgerStore.ledger)
-        let todoBody = todos.isEmpty ? "- なし" : todos.map { "- " + $0.text }.joined(separator: "\n")
-        let decisions = HomeSummary.dayDecisions(from: items, ledger: ledgerStore.ledger)
-        let decisionBody = decisions.isEmpty ? "- なし" : decisions.map { "- " + $0 }.joined(separator: "\n")
-        let withTodos = ReflectionSections.replacingSection("TODO", in: text, with: todoBody)
-        return ReflectionSections.replacingSection("決定事項", in: withTodos, with: decisionBody)
+        ReflectionSections.overlayingLists(
+            in: text,
+            todos: HomeSummary.openTodos(from: items, ledger: ledgerStore.ledger).map(\.text),
+            decisions: HomeSummary.dayDecisions(from: items, ledger: ledgerStore.ledger))
     }
 
     private var timeline: String {
@@ -833,7 +836,8 @@ struct DayReflectionView: View {
     /// 毎回すべての文字起こしを要約し直すより、電力と時間を抑えられる。
     private func run(route tapped: SummaryRoute?) async {
         loading = true; error = nil
-        defer { loading = false; progress = nil }
+        // 途中で失敗しても保存した要約は書き出す
+        defer { loading = false; progress = nil; SyncTrigger.shared.request() }
         do {
             // 経路は開始時に 1 回だけ決める。途中で端末内と外部 API が混ざらないようにする
             let route = try pickRoute(tapped) { routes = $0 }

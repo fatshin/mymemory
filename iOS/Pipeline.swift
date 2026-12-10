@@ -335,6 +335,7 @@ final class Pipeline: NSObject, ObservableObject {
         RecorderEventStore.shared.chunkArrived(endingAt: startedAt.addingTimeInterval(max(0, duration)))
         enqueue(rec.id)
         modelLoadFailures = 0
+        SyncTrigger.shared.request()
         startDrain()
     }
 
@@ -349,6 +350,7 @@ final class Pipeline: NSObject, ObservableObject {
         rec.statusRaw = "pending"; rec.errorMessage = nil; rec.attempts = 0
         modelLoadFailures = 0
         try? context.save()
+        SyncTrigger.shared.request()
         enqueue(rec.id)
         startDrain()
     }
@@ -446,6 +448,7 @@ final class Pipeline: NSObject, ObservableObject {
                 continuedRequestedAt = nil
             }
             let finished = !task.isCancelled && queue.isEmpty && summarized
+            SyncTrigger.shared.request()  // 進捗を送れないため待たない
             handle.complete(success: finished)
             // 要約が途中で止まった・背景で要約できない分 (端末内モデルで非充電) は、前面か充電中に回す
             startSummaryBacklog()
@@ -499,6 +502,7 @@ final class Pipeline: NSObject, ObservableObject {
                 summarized = await summarizeInTask(cancelledBy: handle)
             }
             if activeProcessing === handle { activeProcessing = nil }
+            if !handle.isExpired { await SyncTrigger.shared.syncNow(expiring: handle) }
             handle.complete(success: !task.isCancelled && summarized)
             if !summarized { scheduleIfSummariesPending() }
         }
@@ -638,6 +642,7 @@ final class Pipeline: NSObject, ObservableObject {
                 }
             }
             try? context.save()
+            SyncTrigger.shared.request()
         }
         if !Task.isCancelled { await proofreadBacklog() }
     }
@@ -698,6 +703,7 @@ final class Pipeline: NSObject, ObservableObject {
             }
             rec.needsProofread = false
             try? context.save()
+            SyncTrigger.shared.request()
         }
     }
 
@@ -733,6 +739,7 @@ final class Pipeline: NSObject, ObservableObject {
         let statusBefore = modelStatus
         // 取り消された古い要約は表示に触れない (文字起こしの表示を上書きしない)
         defer { if !Task.isCancelled, modelStatus.hasPrefix("要約を作成中") { modelStatus = statusBefore } }
+        defer { SyncTrigger.shared.request() }
         // 削除・要約済み・対象外になった録音の持ち越しは捨てる (文字起こしをメモリに残さない)
         let ids = Set(targets.map(\.id))
         awaitingReview = awaitingReview.filter { ids.contains($0.key) }

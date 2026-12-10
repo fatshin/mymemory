@@ -5,7 +5,7 @@ import Combine
 @MainActor
 final class TodoLedgerStore: ObservableObject {
     static let shared = TodoLedgerStore()
-    static let defaultsKey = "todoLedger.v1"
+    nonisolated static let defaultsKey = "todoLedger.v1"
 
     @Published private(set) var ledger: TodoLedger
     /// 変化の合図 (一覧の組み直しに使う)。
@@ -42,6 +42,7 @@ final class TodoLedgerStore: ObservableObject {
         ledger = l
         revision += 1
         if let data = try? JSONEncoder().encode(l) { defaults.set(data, forKey: Self.defaultsKey) }
+        SyncTrigger.shared.request()
     }
 }
 
